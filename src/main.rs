@@ -9,7 +9,7 @@ use ctxlane::{
     config::AppPaths,
 };
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(feature = "unqualified-automation", not(target_os = "linux")))]
 use ctxlane::cli::{Command, McpCommand};
 
 fn main() {
@@ -29,7 +29,7 @@ fn run() -> ctxlane::Result<i32> {
     // override, migration guard, authority, credential, or store work. The
     // Linux connector performs its own authenticated socket setup later;
     // this early branch is only the platform boundary.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(feature = "unqualified-automation", not(target_os = "linux")))]
     if let Some(Command::Mcp(args)) = cli.command.as_ref() {
         let McpCommand::Serve(serve) = &args.command;
         if !serve.stdio {

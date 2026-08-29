@@ -47,6 +47,9 @@ jobs:
       - name: Verify locked dependency graph
         run: cargo metadata --locked --format-version 1 > /dev/null
 
+      - name: Verify source inputs are tracked for release provenance
+        run: bash scripts/verify-tracked-inputs.sh
+
       - name: Validate published automation contracts
         shell: bash
         run: |
@@ -96,7 +99,10 @@ jobs:
       - name: Cache Cargo build data
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
-      - name: Test all targets and features
+      - name: Test default-safe command surface
+        run: cargo test --test cli_command_surface --locked
+
+      - name: Test all targets and feature-enabled command surface
         run: cargo test --all-targets --all-features --locked
 
       - name: Qualify Linux connection pidfd attestation

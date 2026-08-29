@@ -2,7 +2,7 @@
 
 This page summarizes the current command surface. The installed binary is authoritative; use `ctxlane --help` and `ctxlane <command> --help` for parser-generated details.
 
-This command surface is fully standalone. Normal CLI and dashboard operations, local profile/context switching, authentication, and supported vendor runs do not start or require a service, controller, MCP server, ASF, or Runmill. The binary also exposes an explicit, Linux-only service lifecycle boundary. `ctxlane mcp serve --stdio` is a bounded client connector to that operator-owned authenticated service socket; it does not accept unauthenticated stdin as caller authority.
+This command surface is fully standalone by default. Normal CLI and dashboard operations, local profile/context switching, authentication, and supported vendor runs do not start or require a service, controller, MCP server, ASF, or Runmill. Default builds retain only the read-only automation status/doctor and secret-free profile automation projection. The unqualified `exec`, `leases`, `mcp`, `service`, and profile-automation mutation commands require a source build with `--features unqualified-automation`; distributed default binaries do not expose them. When feature-enabled, `ctxlane mcp serve --stdio` is a bounded client connector to an operator-owned authenticated service socket; it does not accept unauthenticated stdin as caller authority.
 
 Global options can be supplied with subcommands:
 

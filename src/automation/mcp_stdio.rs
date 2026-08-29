@@ -7,7 +7,10 @@
 #[cfg(target_os = "linux")]
 use std::io::{self, BufRead, Write};
 
-use crate::{Error, Result};
+#[cfg(feature = "unqualified-automation")]
+use crate::Error;
+#[cfg(any(feature = "unqualified-automation", target_os = "linux"))]
+use crate::Result;
 
 #[cfg(target_os = "linux")]
 use crate::config::AppPaths;
@@ -24,6 +27,7 @@ use std::{
 const RESPONSE_MAX_BYTES: usize = crate::automation::mcp::MAX_RECORD_BYTES;
 
 /// Run the bounded STDIO adapter.
+#[cfg(feature = "unqualified-automation")]
 pub(crate) fn run_mcp_stdio(explicit_root: Option<&std::path::Path>) -> Result<i32> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -684,7 +688,7 @@ mod tests {
         assert!(!text.contains("super-secret"));
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(feature = "unqualified-automation", not(target_os = "linux")))]
     #[test]
     fn unsupported_platform_refuses_before_io() {
         assert!(matches!(

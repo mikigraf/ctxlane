@@ -205,6 +205,33 @@ fn explicit_automation_status_is_read_only_and_not_production_qualified() {
     }
 }
 
+#[test]
+fn profile_show_automation_renders_only_the_secret_free_policy_projection() {
+    let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
+    let root = temporary.path().join("ctxlane");
+    run_ok(ctxlane(&root).arg("init"));
+    run_ok(ctxlane(&root).args([
+        "profile",
+        "add",
+        "claude",
+        "private",
+        "--auth",
+        "api-key",
+        "--secret-ref",
+        "keyring://ctxlane/private-handle",
+    ]));
+
+    let output = run_ok(ctxlane(&root).args(["profile", "show", "claude:private", "--automation"]));
+    let rendered = String::from_utf8_lossy(&output.stdout);
+
+    assert!(rendered.contains("automation uid:"));
+    assert!(!rendered.contains("credential:"));
+    assert!(!rendered.contains("state:"));
+    assert!(!rendered.contains("  profile:"));
+    assert!(!rendered.contains("  auth:"));
+    assert!(!rendered.contains("  billing:"));
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn crash_fence_blocks_profile_resource_use_without_opening_the_lease_store() {

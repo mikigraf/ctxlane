@@ -2,10 +2,9 @@ use std::{ffi::OsString, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::model::{
-    AuthArg, AutomationConcurrencyMode, AutomationRole, CodexCredentialStore, Name, ProfileId,
-    Provider, SharedStateIsolationRequirement,
-};
+use crate::model::{AuthArg, CodexCredentialStore, Name, ProfileId, Provider};
+#[cfg(feature = "unqualified-automation")]
+use crate::model::{AutomationConcurrencyMode, AutomationRole, SharedStateIsolationRequirement};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -81,6 +80,7 @@ pub enum Command {
     /// This command never accepts an executable path, shell, environment, or
     /// credential selector.  The service resolves those values from the
     /// persisted lease and its trusted execution configuration.
+    #[cfg(feature = "unqualified-automation")]
     Exec(ExecArgs),
     /// Show selected profiles, billing domains, and credential metadata.
     Status(StatusArgs),
@@ -97,6 +97,7 @@ pub enum Command {
     /// Inspect the explicitly opened automation boundary without starting it.
     Automation(AutomationArgs),
     /// Inspect the explicitly opened automation lease store.
+    #[cfg(feature = "unqualified-automation")]
     Leases(LeasesArgs),
     /// Emit non-secret environment selectors for a shell.
     Env(EnvArgs),
@@ -107,8 +108,10 @@ pub enum Command {
     /// Copy an existing aictx store without moving or deleting source data.
     Migrate(MigrateArgs),
     /// Serve the fixed MCP protocol over an authenticated local transport.
+    #[cfg(feature = "unqualified-automation")]
     Mcp(McpArgs),
     /// Manage the automation service lifecycle.
+    #[cfg(feature = "unqualified-automation")]
     Service(ServiceArgs),
 }
 
@@ -146,6 +149,7 @@ pub struct AutomationDoctorArgs {
     pub json: bool,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 #[command(
     after_long_help = "Examples:\n  ctxlane leases list --active\n  ctxlane leases list --json\n  ctxlane leases inspect lease_01ARZ3NDEKTSV4RRFFQ69G5FAV --json\n  ctxlane leases revoke lease_01ARZ3NDEKTSV4RRFFQ69G5FAV --reason operator-revoked"
@@ -155,6 +159,7 @@ pub struct LeasesArgs {
     pub command: LeasesCommand,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Subcommand)]
 pub enum LeasesCommand {
     /// List redacted lease projections without opening the service authority.
@@ -165,6 +170,7 @@ pub enum LeasesCommand {
     Revoke(LeasesRevokeArgs),
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 pub struct LeasesListArgs {
     /// Restrict results to active, renewing, or error leases.
@@ -175,6 +181,7 @@ pub struct LeasesListArgs {
     pub json: bool,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 pub struct LeasesInspectArgs {
     /// Lease identifier to inspect.
@@ -184,6 +191,7 @@ pub struct LeasesInspectArgs {
     pub json: bool,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 pub struct LeasesRevokeArgs {
     /// Lease identifier to revoke.
@@ -193,18 +201,21 @@ pub struct LeasesRevokeArgs {
     pub reason: String,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 pub struct McpArgs {
     #[command(subcommand)]
     pub command: McpCommand,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Subcommand)]
 pub enum McpCommand {
     /// Start the MCP protocol server over standard input/output.
     Serve(McpServeArgs),
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 pub struct McpServeArgs {
     /// Use standard input/output for the MCP transport.
@@ -212,6 +223,7 @@ pub struct McpServeArgs {
     pub stdio: bool,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 #[command(
     after_long_help = "Examples:\n  ctxlane service start\n  ctxlane service start --once\n  ctxlane service status\n  ctxlane service status --json\n  ctxlane service stop"
@@ -221,6 +233,7 @@ pub struct ServiceArgs {
     pub command: ServiceCommand,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
     /// Start the automation service.
@@ -231,6 +244,7 @@ pub enum ServiceCommand {
     Stop,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 pub struct ServiceStartArgs {
     /// Exit after one connection is accepted, whether served or rejected.
@@ -238,6 +252,7 @@ pub struct ServiceStartArgs {
     pub once: bool,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 pub struct ServiceStatusArgs {
     /// Emit a stable JSON object instead of human-readable text.
@@ -309,6 +324,7 @@ pub enum ProfileCommand {
     /// Add a provider profile with a validated authentication/billing combination.
     Add(ProfileAddArgs),
     /// Enable or disable the explicitly operator-managed automation policy.
+    #[cfg(feature = "unqualified-automation")]
     Automation(ProfileAutomationArgs),
     /// List profiles without resolving or exposing credentials.
     List,
@@ -330,6 +346,7 @@ pub enum ProfileCommand {
     },
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 #[command(
     after_long_help = "Examples:\n  ctxlane profile automation enable codex:ci --environment production --role implementer --caller-subject caller:controller --require-workload-identity\n  ctxlane profile automation disable codex:ci"
@@ -339,6 +356,7 @@ pub struct ProfileAutomationArgs {
     pub command: ProfileAutomationCommand,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Subcommand)]
 pub enum ProfileAutomationCommand {
     /// Enable automation and optionally replace its bounded policy fields.
@@ -347,6 +365,7 @@ pub enum ProfileAutomationCommand {
     Disable(ProfileAutomationDisableArgs),
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ProfileAutomationEnableArgs {
@@ -398,12 +417,14 @@ pub struct ProfileAutomationEnableArgs {
     pub acknowledge_isolation_exception: bool,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 pub struct ProfileAutomationDisableArgs {
     /// Provider profile to manage, for example `codex:ci`.
     pub profile: ProfileId,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Clone, Copy, Debug, ValueEnum)]
 #[value(rename_all = "kebab-case")]
 pub enum WorkloadIdentityMode {
@@ -587,6 +608,7 @@ pub struct RunArgs {
     pub args: Vec<OsString>,
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[derive(Debug, Args)]
 #[command(
     after_long_help = "Example:\n  ctxlane exec --lease lease_01ARZ3NDEKTSV4RRFFQ69G5FAV --generation 7"
@@ -728,6 +750,7 @@ mod tests {
         assert_eq!(run.args[0], "$(touch /tmp/nope)");
     }
 
+    #[cfg(feature = "unqualified-automation")]
     #[test]
     fn exec_requires_lease_and_generation_and_keeps_harness_args_bounded() {
         let cli = Cli::try_parse_from([
@@ -818,6 +841,7 @@ mod tests {
         assert!(automation);
     }
 
+    #[cfg(feature = "unqualified-automation")]
     #[test]
     fn mcp_serve_parses_with_stdio_flag() {
         let cli = Cli::try_parse_from(["ctxlane", "mcp", "serve", "--stdio"])
@@ -829,6 +853,7 @@ mod tests {
         assert!(serve.stdio);
     }
 
+    #[cfg(feature = "unqualified-automation")]
     #[test]
     fn service_start_parses_with_once_flag() {
         let cli = Cli::try_parse_from(["ctxlane", "service", "start", "--once"])
@@ -842,6 +867,7 @@ mod tests {
         assert!(start.once);
     }
 
+    #[cfg(feature = "unqualified-automation")]
     #[test]
     fn service_status_parses_with_json_flag() {
         let cli = Cli::try_parse_from(["ctxlane", "service", "status", "--json"])
@@ -855,6 +881,7 @@ mod tests {
         assert!(status.json);
     }
 
+    #[cfg(feature = "unqualified-automation")]
     #[test]
     fn profile_automation_enable_parses_bounded_policy_flags() {
         let cli = Cli::try_parse_from([
@@ -915,6 +942,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "unqualified-automation")]
     #[test]
     fn leases_commands_require_explicit_read_only_or_refusal_inputs() {
         let cli = Cli::try_parse_from([
@@ -951,6 +979,7 @@ mod tests {
         assert_eq!(revoke.reason, "operator-revoked");
     }
 
+    #[cfg(feature = "unqualified-automation")]
     #[test]
     fn service_stop_parses() {
         let cli = Cli::try_parse_from(["ctxlane", "service", "stop"])

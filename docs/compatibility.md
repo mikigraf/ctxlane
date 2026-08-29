@@ -2,6 +2,8 @@
 
 This document distinguishes implemented behavior from evidence still required in each deployment. It does not promise compatibility with every past or future Claude Code or Codex release.
 
+Distributed default builds are standalone-safe and omit unqualified `exec`, `leases`, `mcp`, `service`, and profile-automation mutation commands. Those experimental surfaces require a source build with the non-default `unqualified-automation` Cargo feature; read-only automation diagnostics and the secret-free profile automation projection remain available by default.
+
 ## Build baseline
 
 | Area | Declared baseline | Repository validation |

@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "authentication"]
 
 [features]
 test-fixtures = []
+unqualified-automation = []
 
 [[bin]]
 name = "ctxlane-test-vendor"

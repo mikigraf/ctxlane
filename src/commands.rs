@@ -15,10 +15,8 @@ use crate::{
     binary::is_in_current_repository,
     cli::{
         AutomationCommand, AutomationDoctorArgs, AutomationStatusArgs, Cli, Command,
-        ContextCommand, CredentialCommand, ExecArgs, InitArgs, LeasesCommand, LeasesInspectArgs,
-        LeasesListArgs, LeasesRevokeArgs, LoginArgs, McpCommand, McpServeArgs, MigrateCommand,
-        ProfileAddArgs, ProfileAutomationCommand, ProfileAutomationDisableArgs,
-        ProfileAutomationEnableArgs, ProfileCommand, ServiceArgs, WorkloadIdentityMode,
+        ContextCommand, CredentialCommand, InitArgs, LoginArgs, MigrateCommand, ProfileAddArgs,
+        ProfileCommand,
     },
     config::{
         AppPaths, MetadataStore, acquire_ordered_profile_locks, ensure_profile_automation_unfenced,
@@ -51,13 +49,20 @@ use crate::{
     shell, tui,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(feature = "unqualified-automation")]
+use crate::cli::{
+    ExecArgs, LeasesCommand, LeasesInspectArgs, LeasesListArgs, LeasesRevokeArgs, McpCommand,
+    McpServeArgs, ProfileAutomationCommand, ProfileAutomationDisableArgs,
+    ProfileAutomationEnableArgs, ServiceArgs, WorkloadIdentityMode,
+};
+
+#[cfg(all(feature = "unqualified-automation", target_os = "linux"))]
 use crate::automation::service::{
     ServiceLifecycleStatus, request_execution_admission, request_service_stop, service_status,
     start_service,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "unqualified-automation", target_os = "linux"))]
 use crate::cli::ServiceCommand;
 
 pub fn execute(cli: Cli, paths: &AppPaths) -> Result<i32> {
@@ -155,6 +160,7 @@ pub fn execute(cli: Cli, paths: &AppPaths) -> Result<i32> {
                 contextualize_run_credential_error(error, &resolved.id, &resolved.profile)
             })
         }
+        #[cfg(feature = "unqualified-automation")]
         Some(Command::Exec(args)) => execute_exec(paths, &args),
         Some(Command::Status(args)) => execute_status(
             &store,
@@ -237,10 +243,13 @@ pub fn execute(cli: Cli, paths: &AppPaths) -> Result<i32> {
             AutomationCommand::Status(status) => execute_automation_status(paths, &status),
             AutomationCommand::Doctor(doctor) => execute_automation_doctor(&store, paths, &doctor),
         },
+        #[cfg(feature = "unqualified-automation")]
         Some(Command::Leases(args)) => execute_leases(&store, paths, args.command),
+        #[cfg(feature = "unqualified-automation")]
         Some(Command::Mcp(args)) => match args.command {
             McpCommand::Serve(serve_args) => execute_mcp_stdio(cli.root.as_deref(), &serve_args),
         },
+        #[cfg(feature = "unqualified-automation")]
         Some(Command::Service(args)) => execute_service(paths, &args),
         Some(Command::Env(args)) => {
             let (config, state) = store.load_metadata()?;
@@ -300,6 +309,7 @@ pub fn execute(cli: Cli, paths: &AppPaths) -> Result<i32> {
     }
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn execute_mcp_stdio(explicit_root: Option<&Path>, args: &McpServeArgs) -> Result<i32> {
     if !args.stdio {
         return Err(Error::InvalidInput(
@@ -309,6 +319,7 @@ fn execute_mcp_stdio(explicit_root: Option<&Path>, args: &McpServeArgs) -> Resul
     crate::automation::mcp_stdio::run_mcp_stdio(explicit_root)
 }
 
+#[cfg(feature = "unqualified-automation")]
 #[allow(clippy::needless_return)]
 fn execute_exec(paths: &AppPaths, args: &ExecArgs) -> Result<i32> {
     if args.generation == 0 {
@@ -524,6 +535,7 @@ fn execute_automation_doctor(
     Ok(0)
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn execute_leases(store: &MetadataStore, paths: &AppPaths, command: LeasesCommand) -> Result<i32> {
     match command {
         LeasesCommand::List(args) => execute_leases_list(store, paths, &args),
@@ -532,6 +544,7 @@ fn execute_leases(store: &MetadataStore, paths: &AppPaths, command: LeasesComman
     }
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn execute_leases_list(
     store: &MetadataStore,
     paths: &AppPaths,
@@ -573,6 +586,7 @@ fn execute_leases_list(
     Ok(0)
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn execute_leases_inspect(
     store: &MetadataStore,
     paths: &AppPaths,
@@ -609,6 +623,7 @@ fn execute_leases_inspect(
     Ok(0)
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn execute_leases_revoke(args: &LeasesRevokeArgs) -> Result<i32> {
     if args.reason.trim().is_empty() {
         return Err(Error::InvalidInput(
@@ -623,6 +638,7 @@ fn execute_leases_revoke(args: &LeasesRevokeArgs) -> Result<i32> {
     ))
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn lease_result_json(
     lease: &crate::automation::store::LeaseInspection,
 ) -> Result<serde_json::Value> {
@@ -630,6 +646,7 @@ fn lease_result_json(
         .map_err(|_| Error::InvalidConfig("failed to serialize lease projection".to_owned()))
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn print_lease_summary(lease: &crate::automation::store::LeaseInspection) {
     println!(
         "{}\t{}\t{}\t{}\t{}\t{}",
@@ -642,6 +659,7 @@ fn print_lease_summary(lease: &crate::automation::store::LeaseInspection) {
     );
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn print_lease_details(lease: &crate::automation::store::LeaseInspection) {
     println!("  lease:          {}", lease.lease_id);
     println!("  status:         {}", lease_status_label(lease.status));
@@ -664,6 +682,7 @@ fn lease_diagnostic_error(error: crate::automation::store::StoreError) -> Error 
     Error::PolicyRefused(format!("lease diagnostics unavailable: {error}"))
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn lease_status_label(status: crate::automation::contracts::LeaseStatus) -> &'static str {
     match status {
         crate::automation::contracts::LeaseStatus::Requested => "requested",
@@ -677,6 +696,7 @@ fn lease_status_label(status: crate::automation::contracts::LeaseStatus) -> &'st
     }
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn lease_role_label(role: crate::automation::contracts::AgentRole) -> &'static str {
     match role {
         crate::automation::contracts::AgentRole::Implementer => "implementer",
@@ -685,6 +705,7 @@ fn lease_role_label(role: crate::automation::contracts::AgentRole) -> &'static s
     }
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn lease_reason_label(reason: crate::automation::contracts::LeaseReasonCode) -> &'static str {
     match reason {
         crate::automation::contracts::LeaseReasonCode::Completed => "completed",
@@ -711,8 +732,9 @@ fn lease_reason_label(reason: crate::automation::contracts::LeaseReasonCode) -> 
     }
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn execute_service(paths: &AppPaths, args: &ServiceArgs) -> Result<i32> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(feature = "unqualified-automation", not(target_os = "linux")))]
     {
         let _ = (paths, args);
         Err(Error::PolicyRefused(
@@ -747,7 +769,7 @@ fn execute_service(paths: &AppPaths, args: &ServiceArgs) -> Result<i32> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "unqualified-automation", target_os = "linux"))]
 fn render_service_status(status: &ServiceLifecycleStatus, json: bool) -> Result<()> {
     if json {
         let state_str = match status {
@@ -795,7 +817,7 @@ fn render_service_status(status: &ServiceLifecycleStatus, json: bool) -> Result<
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "unqualified-automation", target_os = "linux"))]
 fn render_service_stop_response(status: &ServiceLifecycleStatus) -> Result<()> {
     match status {
         ServiceLifecycleStatus::Stopped => println!("Service is stopped."),
@@ -844,7 +866,7 @@ pub fn guard_startup(cli: &Cli, target: &AppPaths) -> Result<Option<MigrationSta
         return Ok(None);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(feature = "unqualified-automation", not(target_os = "linux")))]
     if matches!(cli.command.as_ref(), Some(Command::Service(_))) {
         return Ok(None);
     }
@@ -1280,6 +1302,7 @@ fn execute_profile(
             println!("Added profile {}.", receipt.id);
             Ok(0)
         }
+        #[cfg(feature = "unqualified-automation")]
         ProfileCommand::Automation(args) => match args.command {
             ProfileAutomationCommand::Enable(enable) => {
                 execute_profile_automation_enable(store, enable)
@@ -1312,9 +1335,10 @@ fn execute_profile(
                 .profiles
                 .get(&profile)
                 .ok_or_else(|| profile_not_found(&config, &profile))?;
-            print_profile(&profile, value, true, None);
             if automation {
                 print_automation_profile_policy(&profile, value);
+            } else {
+                print_profile(&profile, value, true, None);
             }
             Ok(0)
         }
@@ -1373,6 +1397,7 @@ fn execute_profile(
     }
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn execute_profile_automation_enable(
     store: &MetadataStore,
     args: ProfileAutomationEnableArgs,
@@ -1436,6 +1461,7 @@ fn execute_profile_automation_enable(
     Ok(0)
 }
 
+#[cfg(feature = "unqualified-automation")]
 fn execute_profile_automation_disable(
     store: &MetadataStore,
     args: &ProfileAutomationDisableArgs,
@@ -2956,7 +2982,7 @@ mod startup_guard_tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(feature = "unqualified-automation", not(target_os = "linux")))]
     fn non_linux_service_commands_bypass_startup_guard_without_root_creation() {
         let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
         let absent_root = temporary.path().join("nonexistent");
