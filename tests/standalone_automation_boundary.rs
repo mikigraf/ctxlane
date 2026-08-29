@@ -223,6 +223,8 @@ fn profile_show_automation_renders_only_the_secret_free_policy_projection() {
 
     let output = run_ok(ctxlane(&root).args(["profile", "show", "claude:private", "--automation"]));
     let rendered = String::from_utf8_lossy(&output.stdout);
+    let root_path = root.display().to_string();
+    let state_path = root.join("state").display().to_string();
 
     assert!(rendered.contains("automation uid:"));
     assert!(!rendered.contains("credential:"));
@@ -230,6 +232,17 @@ fn profile_show_automation_renders_only_the_secret_free_policy_projection() {
     assert!(!rendered.contains("  profile:"));
     assert!(!rendered.contains("  auth:"));
     assert!(!rendered.contains("  billing:"));
+    for sensitive in [
+        "keyring://ctxlane/private-handle",
+        "private-handle",
+        root_path.as_str(),
+        state_path.as_str(),
+    ] {
+        assert!(
+            !rendered.contains(sensitive),
+            "automation projection exposed {sensitive}"
+        );
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
