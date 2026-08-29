@@ -581,17 +581,16 @@ impl RawAudit {
             "lease.refused" | "lease.closed" | "lease.revoked" | "lease.expired"
             | "lease.error" => recovery_state == RecoveryState::None && !quarantined,
             "lease.recovery-required" => {
-                quarantined == prior.quarantined
-                    && matches!(
-                        (prior.recovery_state, recovery_state),
-                        (
-                            RecoveryState::None | RecoveryState::Required,
-                            RecoveryState::Required
-                        ) | (
-                            RecoveryState::Required | RecoveryState::Reconciling,
-                            RecoveryState::Reconciling
-                        )
+                matches!(
+                    (prior.recovery_state, recovery_state),
+                    (
+                        RecoveryState::None | RecoveryState::Required,
+                        RecoveryState::Required
+                    ) | (
+                        RecoveryState::Required | RecoveryState::Reconciling,
+                        RecoveryState::Reconciling
                     )
+                ) && (quarantined == prior.quarantined || (!prior.quarantined && quarantined))
             }
             "lease.quarantined" => {
                 !prior.quarantined && quarantined && recovery_state == prior.recovery_state

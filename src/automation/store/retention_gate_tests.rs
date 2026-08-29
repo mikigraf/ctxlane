@@ -176,7 +176,8 @@ pub(super) fn closed_with_exited_process(
     store
         .test_connection()
         .execute_batch(&format!(
-            "INSERT INTO lease_processes (
+            "BEGIN IMMEDIATE;
+             INSERT INTO lease_processes (
                 process_id, lease_id, service_generation, state, process_id_number,
                 process_identity, execution_handle, worker_identity,
                 observed_fencing_generation, launch_intent_at_utc,
@@ -190,6 +191,27 @@ pub(super) fn closed_with_exited_process(
                 '2026-08-22T10:00:05Z', 1787392805, 0,
                 '{ended_at}', unixepoch('{ended_at}'), 0, 0
              FROM leases WHERE lease_id = '{lease_id}';
+             INSERT INTO process_event_details (
+                audit_event_id, lease_id, process_id, record_format_version,
+                session_id, execution_request_id, process_row_version,
+                session_row_version, exit_class
+             ) SELECT 'audit_00000000000000000000000003', p.lease_id,
+                p.process_id, 1, NULL, NULL, NULL, NULL, NULL
+             FROM lease_processes p WHERE p.lease_id = '{lease_id}';
+             INSERT INTO process_event_details (
+                audit_event_id, lease_id, process_id, record_format_version,
+                session_id, execution_request_id, process_row_version,
+                session_row_version, exit_class
+             ) SELECT 'audit_00000000000000000000000004', p.lease_id,
+                p.process_id, 1, NULL, NULL, NULL, NULL, NULL
+             FROM lease_processes p WHERE p.lease_id = '{lease_id}';
+             INSERT INTO process_event_details (
+                audit_event_id, lease_id, process_id, record_format_version,
+                session_id, execution_request_id, process_row_version,
+                session_row_version, exit_class
+             ) SELECT 'audit_00000000000000000000000005', p.lease_id,
+                p.process_id, 1, NULL, NULL, NULL, NULL, 'GRACEFUL'
+             FROM lease_processes p WHERE p.lease_id = '{lease_id}';
              UPDATE leases SET next_audit_sequence = 6 WHERE lease_id = '{lease_id}';
              INSERT INTO audit_events (
                 audit_event_id, lease_id, sequence, service_generation, event_type,
@@ -244,7 +266,8 @@ pub(super) fn closed_with_exited_process(
                 l.environment, l.authenticated_caller, l.host_identity,
                 l.fencing_generation, l.effective_policy_digest
              FROM leases l JOIN lease_requests r USING (request_record_id)
-             WHERE l.lease_id = '{lease_id}';"
+             WHERE l.lease_id = '{lease_id}';
+             COMMIT;"
         ))
         .unwrap_or_else(|error| panic!("process history: {error}"));
     let lease_control = control(&request, &authenticated_caller, &authenticated_host, 1);
@@ -338,6 +361,7 @@ fn old_global_audit_and_multiple_released_history_are_summarized_and_pruned() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:01:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("v3 reopen: {error:?}"))
     .into_ready(&stamp("2026-08-22T10:01:01Z"))
@@ -346,8 +370,8 @@ fn old_global_audit_and_multiple_released_history_are_summarized_and_pruned() {
         store
             .test_connection()
             .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-            .unwrap_or_else(|error| panic!("v3 version: {error}")),
-        3
+            .unwrap_or_else(|error| panic!("v4 version: {error}")),
+        4
     );
     assert_eq!(released_history(&store, &lease_id), legacy);
     assert_eq!(

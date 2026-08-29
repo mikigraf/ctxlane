@@ -35,8 +35,8 @@ pub use types::{
     IDENTITY_LEASE_REQUEST_SCHEMA, IDENTITY_LEASE_SCHEMA, IdentityLeaseRequestSchema,
     IdentityLeaseSchema, IsolationClassification, KeyId, LeaseId, LeaseReasonCode, LeaseStatus,
     ProbeCost, ProfileRef, ProfileUid, Provider, READINESS_SCHEMA, ReadinessSchema,
-    ReadinessStatus, RefusalCode, RepositoryId, RunId, Sha256Digest, TenantId,
-    WORK_ORDER_AUTHORIZATION_SCHEMA, WorkOrderAuthorizationSchema, WorkOrderId,
+    ReadinessStatus, RefusalCode, RepositoryId, RunId, SERVICE_METRICS_SCHEMA, Sha256Digest,
+    TenantId, WORK_ORDER_AUTHORIZATION_SCHEMA, WorkOrderAuthorizationSchema, WorkOrderId,
     WorkOrderProofAlgorithm, WorkspaceId,
 };
 

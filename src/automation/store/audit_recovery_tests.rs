@@ -69,6 +69,7 @@ fn process_start_requires_a_matching_launch_intent() {
     connection
         .execute_batch(
             "DROP TRIGGER audit_events_immutable;
+             DELETE FROM process_event_details;
              DELETE FROM lease_processes;
              DELETE FROM audit_events WHERE sequence = 3;
              UPDATE audit_events SET sequence = 3 WHERE sequence = 4;
@@ -97,7 +98,10 @@ fn unmatched_process_audit_cannot_escape_the_recovery_gate() {
     recovery_tests::insert_running_evidence(ready.test_connection());
     ready
         .test_connection()
-        .execute("DELETE FROM lease_processes", [])
+        .execute_batch(
+            "DELETE FROM process_event_details;
+             DELETE FROM lease_processes;",
+        )
         .unwrap_or_else(|error| panic!("remove process evidence: {error}"));
     let before = ready
         .test_connection()
@@ -125,6 +129,7 @@ fn unmatched_process_audit_cannot_escape_the_recovery_gate() {
             &fixture.paths,
             &fixture.installation,
             &load_tests::stamp("2026-08-22T10:01:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         ),
         Err(StoreError::IntegrityCheckFailed)
     ));

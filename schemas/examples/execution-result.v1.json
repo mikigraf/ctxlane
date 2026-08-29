@@ -1,0 +1,8 @@
+{
+  "schema": "ctxlane.execution-result/v1",
+  "operation": "execution-start",
+  "status": "started",
+  "request_id": "exec-lease_01ARZ3NDEKTSV4RRFFQ69G5FB0",
+  "harness": "fixed-fake-provider-v1",
+  "production_qualified": false
+}

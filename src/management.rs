@@ -183,6 +183,31 @@ pub fn edit_profile(
     })
 }
 
+/// Replace only the operator-owned automation policy for a profile.
+///
+/// This intentionally routes through `edit_profile`, which holds the stable
+/// profile/lifecycle locks, checks the unresolved automation fence, and lets
+/// `MetadataStore::update_config` validate and atomically persist the complete
+/// configuration. No repository or MCP input is accepted at this boundary.
+pub fn edit_profile_automation(
+    store: &MetadataStore,
+    id: &ProfileId,
+    expected: &Profile,
+    automation: AutomationPolicy,
+) -> Result<ProfileReceipt> {
+    let edit = match expected {
+        Profile::Claude { .. } => ProfileEdit::Claude(ClaudeProfileEdit {
+            automation: Some(automation),
+            ..ClaudeProfileEdit::default()
+        }),
+        Profile::Codex { .. } => ProfileEdit::Codex(CodexProfileEdit {
+            automation: Some(automation),
+            ..CodexProfileEdit::default()
+        }),
+    };
+    edit_profile(store, id, expected, edit)
+}
+
 pub fn rename_profile(
     store: &MetadataStore,
     old: &ProfileId,

@@ -128,6 +128,51 @@ fn source_digest_mismatch_precedes_full_capacity_without_resource_or_refusal() {
 }
 
 #[test]
+fn service_activation_wrapper_terminalizes_resolution_binding_mismatch() {
+    let fixture = Fixture::new();
+    let mut store = fixture.ready();
+    let request = fixture.request("01ARZ3NDEKTSV4RRFFQ69G5FB9");
+    let authenticated_caller = caller();
+    let authenticated_host = host();
+    let (lease_id, row_version) = begin(&mut store, &request, 100);
+    let control = AuthenticatedRequestControl::new(
+        &lease_id,
+        row_version,
+        &authenticated_caller,
+        &authenticated_host,
+    );
+    let policy = effective_policy(
+        &request,
+        &authenticated_caller,
+        &authenticated_host,
+        AutomationConcurrencyMode::Exclusive,
+        IsolationClassification::CredentialIsolated,
+        None,
+        [1, 1, 1, 1],
+    );
+
+    let refused = store
+        .activate_requested_with_policy(
+            &control,
+            &policy,
+            resolution('R', IsolationClassification::PerLeaseIsolated),
+            &clock(&store, "2026-08-22T10:00:03Z", 101),
+        )
+        .unwrap_or_else(|error| panic!("service activation refusal: {error:?}"));
+    assert_eq!(
+        refused.committed_response().map(|value| value.status),
+        Some(LeaseStatus::Refused)
+    );
+    assert_eq!(refused.domain_result(), &Ok(()));
+    assert_eq!(
+        refused
+            .committed_response()
+            .and_then(|value| value.refusal_code),
+        Some(RefusalCode::ProfileNotReady)
+    );
+}
+
+#[test]
 fn requested_ttl_above_each_policy_ceiling_is_a_binding_error_before_capacity() {
     for (index, ceiling) in ["maximum-ttl", "maximum-session"].into_iter().enumerate() {
         let fixture = Fixture::new();

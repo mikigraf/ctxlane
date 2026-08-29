@@ -6,7 +6,7 @@ use crate::automation::contracts::{
 
 use super::{CommittedMutation, StoreError};
 
-const STORE_ERRORS: [StoreError; 17] = [
+const STORE_ERRORS: [StoreError; 18] = [
     StoreError::UnsupportedPlatform,
     StoreError::ServiceBusy,
     StoreError::UnsafeStorage,
@@ -24,6 +24,7 @@ const STORE_ERRORS: [StoreError; 17] = [
     StoreError::InvalidTransition,
     StoreError::LeaseNotFound,
     StoreError::ConcurrentMutation,
+    StoreError::InvalidBootIdentity,
 ];
 
 fn parsed<T>(value: &str) -> T

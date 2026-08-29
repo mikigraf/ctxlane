@@ -1,0 +1,202 @@
+use thiserror::Error;
+
+use crate::automation::{
+    authority::ProofError,
+    contracts::{
+        AutomationError, AutomationErrorCode, AutomationErrorSchema, AutomationOperation,
+        ClientRequestId,
+    },
+    store::StoreError,
+};
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub(crate) enum ServiceError {
+    #[error("the request payload is invalid")]
+    InvalidPayload,
+    #[error("the work-order proof is invalid")]
+    ProofInvalid,
+    #[error("the request authorization is invalid")]
+    AuthorizationInvalid,
+    #[error("the request is invalid")]
+    InvalidRequest,
+    #[error("the service rate limit was exceeded")]
+    RateLimited,
+    #[error("store operation failed")]
+    StoreFailed,
+    #[error("store operation failed")]
+    Store(StoreError),
+    #[error("lease lifecycle mutation is unavailable without durable operation replay")]
+    LifecycleMutationUnavailable,
+    #[error("the caller is not authenticated")]
+    CallerUnauthenticated,
+    #[error("this platform does not support the automation service")]
+    UnsupportedPlatform,
+}
+
+impl From<ProofError> for ServiceError {
+    fn from(_: ProofError) -> Self {
+        Self::ProofInvalid
+    }
+}
+
+impl From<StoreError> for ServiceError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl ServiceError {
+    pub(crate) fn automation_error(
+        self,
+        operation: AutomationOperation,
+        client_request_id: Option<ClientRequestId>,
+    ) -> AutomationError {
+        let code = match self {
+            Self::InvalidPayload | Self::InvalidRequest | Self::AuthorizationInvalid => {
+                AutomationErrorCode::InvalidRequest
+            }
+            Self::RateLimited => AutomationErrorCode::RateLimited,
+            Self::ProofInvalid => AutomationErrorCode::CallerUnauthorized,
+            Self::CallerUnauthenticated => AutomationErrorCode::CallerUnauthenticated,
+            Self::StoreFailed | Self::LifecycleMutationUnavailable => {
+                AutomationErrorCode::StoreUnavailable
+            }
+            Self::Store(error) => {
+                if operation == AutomationOperation::LeaseAcquire {
+                    return error.acquire_automation_error(client_request_id);
+                }
+                AutomationErrorCode::StoreUnavailable
+            }
+            // Mutation retries must return the original committed result. The
+            // current store has no operation journal keyed by the MCP request
+            // ID, so keep this boundary explicitly closed rather than exposing
+            // a non-idempotent terminal mutator through MCP.
+            Self::UnsupportedPlatform => AutomationErrorCode::UnsupportedPlatform,
+        };
+
+        AutomationError {
+            schema: AutomationErrorSchema,
+            operation,
+            code,
+            client_request_id,
+            lease_id: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::store::StoreError;
+
+    #[test]
+    fn store_error_idempotency_conflict_projects_identically() {
+        let store_error = StoreError::IdempotencyConflict;
+        let service_error = ServiceError::Store(store_error);
+
+        let service_projection =
+            service_error.automation_error(AutomationOperation::LeaseAcquire, None);
+        let store_projection = store_error.acquire_automation_error(None);
+
+        assert_eq!(service_projection.code, store_projection.code);
+        assert_eq!(
+            service_projection.code,
+            AutomationErrorCode::IdempotencyConflict
+        );
+    }
+
+    #[test]
+    fn store_error_unsupported_schema_projects_identically() {
+        let store_error = StoreError::UnsupportedSchema;
+        let service_error = ServiceError::Store(store_error);
+
+        let service_projection =
+            service_error.automation_error(AutomationOperation::LeaseAcquire, None);
+        let store_projection = store_error.acquire_automation_error(None);
+
+        assert_eq!(service_projection.code, store_projection.code);
+        assert_eq!(
+            service_projection.code,
+            AutomationErrorCode::UnsupportedSchema
+        );
+    }
+
+    #[test]
+    fn store_error_recovery_required_projects_identically() {
+        let store_error = StoreError::RecoveryRequired;
+        let service_error = ServiceError::Store(store_error);
+
+        let service_projection =
+            service_error.automation_error(AutomationOperation::LeaseAcquire, None);
+        let store_projection = store_error.acquire_automation_error(None);
+
+        assert_eq!(service_projection.code, store_projection.code);
+        assert_eq!(
+            service_projection.code,
+            AutomationErrorCode::ServiceRecovering
+        );
+    }
+
+    #[test]
+    fn store_error_invalid_request_projects_identically() {
+        let store_error = StoreError::InvalidRequest;
+        let service_error = ServiceError::Store(store_error);
+
+        let service_projection =
+            service_error.automation_error(AutomationOperation::LeaseAcquire, None);
+        let store_projection = store_error.acquire_automation_error(None);
+
+        assert_eq!(service_projection.code, store_projection.code);
+        assert_eq!(service_projection.code, AutomationErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn store_error_concurrent_mutation_projects_identically() {
+        let store_error = StoreError::ConcurrentMutation;
+        let service_error = ServiceError::Store(store_error);
+
+        let service_projection =
+            service_error.automation_error(AutomationOperation::LeaseAcquire, None);
+        let store_projection = store_error.acquire_automation_error(None);
+
+        assert_eq!(service_projection.code, store_projection.code);
+        assert_eq!(
+            service_projection.code,
+            AutomationErrorCode::StoreUnavailable
+        );
+    }
+
+    #[test]
+    fn store_error_projections_have_no_lease_id() {
+        let store_error = StoreError::IdempotencyConflict;
+        let service_error = ServiceError::Store(store_error);
+
+        let service_projection =
+            service_error.automation_error(AutomationOperation::LeaseAcquire, None);
+
+        assert!(service_projection.lease_id.is_none());
+    }
+
+    #[test]
+    fn lifecycle_mutation_unavailability_is_a_typed_common_refusal() {
+        let client_request_id: ClientRequestId = "req_01ARZ3NDEKTSV4RRFFQ69G5FAV"
+            .parse()
+            .unwrap_or_else(|error| panic!("client request id: {error}"));
+        let projected = ServiceError::LifecycleMutationUnavailable.automation_error(
+            AutomationOperation::LeaseClose,
+            Some(client_request_id.clone()),
+        );
+        assert_eq!(projected.code, AutomationErrorCode::StoreUnavailable);
+        assert_eq!(projected.client_request_id, Some(client_request_id));
+        assert!(projected.lease_id.is_none());
+        assert!(projected.validate().is_ok());
+    }
+
+    #[test]
+    fn rate_limit_projects_to_the_stable_wire_code() {
+        let projected =
+            ServiceError::RateLimited.automation_error(AutomationOperation::ProfileReadiness, None);
+        assert_eq!(projected.code, AutomationErrorCode::RateLimited);
+        assert!(projected.validate().is_ok());
+    }
+}

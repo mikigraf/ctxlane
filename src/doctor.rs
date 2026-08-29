@@ -466,6 +466,7 @@ mod tests {
                     allowed_environments: BTreeSet::from(["production".to_owned()]),
                     allowed_workload_labels: BTreeMap::new(),
                     workload_identity_context: None,
+                    trust: None,
                     minimum_codex_version: "0.148.0".to_owned(),
                 }),
                 automation: AutomationPolicy::default(),

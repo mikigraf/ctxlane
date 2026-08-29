@@ -4,13 +4,15 @@ use std::{
     io::ErrorKind,
 };
 
+#[cfg(target_os = "linux")]
+use rusqlite::OptionalExtension;
 use rusqlite::{Connection, MAIN_DB, OpenFlags, TransactionBehavior, params};
 
 use crate::{
     automation::{
         contracts::{
-            CallerSubject, HostIdentity, IdentityLeaseRequest, LeaseId, LeaseStatus, RefusalCode,
-            Sha256Digest, UtcTimestamp,
+            CallerSubject, HostIdentity, IdentityLeaseRequest, IdentityLeaseResponse, LeaseId,
+            LeaseStatus, RefusalCode, Sha256Digest, UtcTimestamp,
         },
         lease::{ClockSample, ServiceClockGeneration},
     },
@@ -25,7 +27,7 @@ use crate::{
 };
 
 use super::{
-    BeginAcquireResult, PersistedAcquireOutcome, StoreError,
+    BeginAcquireResult, PersistedAcquireOutcome, ServiceStartEvidence, StoreError,
     fence::fence_store_error,
     ids::{AUDIT_PREFIX, LEASE_PREFIX, REQUEST_PREFIX, allocate_id},
     load, migrations,
@@ -60,6 +62,7 @@ pub(super) struct StoreCore {
     pub(super) fail_next_post_terminal_cleanup_integrity: bool,
     _service_lock: File,
     pub(super) service_generation: ServiceClockGeneration,
+    pub(super) boot_identity: ServiceStartEvidence,
 }
 
 /// An opened store that has recorded a new, recovery-incomplete generation.
@@ -77,6 +80,7 @@ impl RecoveringStore {
         paths: &AppPaths,
         installation_uid: &InstallationUid,
         now: &UtcTimestamp,
+        evidence: ServiceStartEvidence,
     ) -> Result<Self, StoreError> {
         let now = StoredTimestamp::from_utc(now)?;
         let automation_dir = paths.automation_state_dir();
@@ -144,7 +148,7 @@ impl RecoveringStore {
         verify_connection_settings(&connection)?;
         validate_existing_sidecars(&database_path)?;
 
-        let service_generation = insert_service_generation(&mut connection, &now)?;
+        let service_generation = insert_service_generation(&mut connection, &evidence, &now)?;
         Ok(Self {
             core: StoreCore {
                 connection,
@@ -163,6 +167,7 @@ impl RecoveringStore {
                 fail_next_post_terminal_cleanup_integrity: false,
                 _service_lock: service_lock,
                 service_generation,
+                boot_identity: evidence,
             },
         })
     }
@@ -188,7 +193,8 @@ impl RecoveringStore {
                         WHERE status IN ('REQUESTED', 'ACTIVE', 'RENEWING', 'ERROR')
                            OR recovery_state <> 'NONE' OR quarantined = 1)
                     OR EXISTS(SELECT 1 FROM capacity_reservations WHERE state <> 'RELEASED')
-                    OR EXISTS(SELECT 1 FROM lease_processes WHERE state <> 'EXITED')",
+                    OR EXISTS(SELECT 1 FROM lease_processes WHERE state <> 'EXITED')
+                    OR EXISTS(SELECT 1 FROM lease_sessions WHERE state <> 'CLOSED')",
                 [],
                 |row| row.get(0),
             )
@@ -206,6 +212,9 @@ impl RecoveringStore {
         }
 
         // This is intentionally the final write in the readiness transaction.
+        // The boot-identity equality is exact: readiness only completes when
+        // the current generation's persisted boot identity is non-NULL and
+        // matches the evidence this open() call retained.
         let changed = transaction
             .execute(
                 "UPDATE service_generations
@@ -215,8 +224,16 @@ impl RecoveringStore {
                      recovery_completed_at_nanos = ?3
                  WHERE service_generation = ?4
                    AND start_outcome = 'RECOVERY_INCOMPLETE'
-                   AND recovery_completed_at_utc IS NULL",
-                params![now.wire, now.seconds, now.nanos, generation],
+                   AND recovery_completed_at_utc IS NULL
+                   AND boot_identity IS NOT NULL
+                   AND boot_identity = ?5",
+                params![
+                    now.wire,
+                    now.seconds,
+                    now.nanos,
+                    generation,
+                    core.boot_identity.canonical()
+                ],
             )
             .map_err(|_| StoreError::DatabaseUnavailable)?;
         if changed != 1 {
@@ -226,6 +243,144 @@ impl RecoveringStore {
             .commit()
             .map_err(|_| StoreError::DatabaseUnavailable)?;
         Ok(ReadyStore { core })
+    }
+
+    /// Complete the startup process-reconciliation boundary with a trusted
+    /// service clock.  Prior-generation process rows are first moved into the
+    /// durable quarantine state, then inspected/terminated outside SQLite by
+    /// the sealed pidfd supervisor.  Readiness is evaluated only after every
+    /// exact-CAS proof has committed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn into_ready_with_clock(
+        mut self,
+        clock: &ClockSample,
+    ) -> Result<ReadyStore, StoreError> {
+        if clock.service_generation() != self.core.service_generation {
+            return Err(StoreError::ConcurrentMutation);
+        }
+        self.reconcile_prior_processes(clock)?;
+        self.into_ready(clock.wall())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reconcile_prior_processes(&mut self, clock: &ClockSample) -> Result<(), StoreError> {
+        let current_generation = i64::try_from(self.core.service_generation.get())
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        let transaction = self
+            .core
+            .connection
+            .unchecked_transaction()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        let mut statement = transaction
+            .prepare(
+                "SELECT process_id FROM lease_processes
+                 WHERE record_format_version = 2
+                   AND state <> 'EXITED' AND service_generation < ?1
+                 ORDER BY process_id",
+            )
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        let process_ids = statement
+            .query_map([current_generation], |row| row.get::<_, String>(0))
+            .map_err(|_| StoreError::IntegrityCheckFailed)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        drop(statement);
+        transaction
+            .commit()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+
+        for process_id in process_ids {
+            let state = self.process_recovery_state(&process_id)?;
+            match state.as_deref() {
+                Some("LAUNCH_INTENT") => {
+                    // A launch-intent row has no birth evidence by definition;
+                    // resolve it with the exact-CAS launch-abort writer.  It
+                    // must never enter the pidfd supervisor boundary.
+                    self.abort_prior_launch(&process_id, clock.wall())?;
+                    continue;
+                }
+                Some("QUARANTINED") | Some("RECOVERY_REQUIRED") => {}
+                Some("STOPPING") => {
+                    // A normal stop can leave STOPPING/NONE behind a crash;
+                    // move it through the same quarantine gate as any other
+                    // prior-generation live row.  Only a previously recorded
+                    // LIVE recovery proof may go straight to termination.
+                    let disposition = self.process_recovery_disposition(&process_id)?;
+                    if disposition.as_deref() == Some("VERIFIED_LIVE") {
+                        self.reconcile_process(
+                            &process_id,
+                            super::recovery_adapter::ProcessRecoveryAction::Terminate,
+                            clock,
+                        )?;
+                        continue;
+                    }
+                    self.quarantine_prior_process(&process_id, clock.wall())?;
+                }
+                Some(_) => {
+                    self.quarantine_prior_process(&process_id, clock.wall())?;
+                }
+                None => return Err(StoreError::InvalidTransition),
+            }
+
+            let _ = self.reconcile_process(
+                &process_id,
+                super::recovery_adapter::ProcessRecoveryAction::Inspect,
+                clock,
+            )?;
+            if self.process_recovery_state(&process_id)?.as_deref() == Some("STOPPING") {
+                self.reconcile_process(
+                    &process_id,
+                    super::recovery_adapter::ProcessRecoveryAction::Terminate,
+                    clock,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_recovery_state(&mut self, process_id: &str) -> Result<Option<String>, StoreError> {
+        let transaction = self
+            .core
+            .connection
+            .unchecked_transaction()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        let state = transaction
+            .query_row(
+                "SELECT state FROM lease_processes WHERE process_id = ?1",
+                [process_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        transaction
+            .commit()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        Ok(state)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_recovery_disposition(
+        &mut self,
+        process_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let transaction = self
+            .core
+            .connection
+            .unchecked_transaction()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        let disposition = transaction
+            .query_row(
+                "SELECT recovery_disposition FROM lease_processes WHERE process_id = ?1",
+                [process_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        transaction
+            .commit()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        Ok(disposition)
     }
 
     pub(crate) fn recovery_candidates(
@@ -261,7 +416,22 @@ impl ReadyStore {
         self.core.service_generation
     }
 
-    pub(in crate::automation::store) fn begin_acquire(
+    /// Return only the store state that can be projected by the capability-free
+    /// service-health response.  The connection probe is read-only; cleanup
+    /// debt remains a separate false readiness condition even after startup.
+    pub(crate) fn health_projection(&self) -> super::ReadyStoreHealth {
+        let store_available = self
+            .core
+            .connection
+            .query_row("SELECT 1", [], |_| Ok::<(), rusqlite::Error>(()))
+            .is_ok();
+        super::ReadyStoreHealth {
+            store_available,
+            recovery_complete: store_available && !self.core.has_cleanup_deferred(),
+        }
+    }
+
+    pub(crate) fn begin_acquire(
         &mut self,
         request: &IdentityLeaseRequest,
         caller: &CallerSubject,
@@ -418,6 +588,73 @@ impl ReadyStore {
             }
         };
         finish_acquire_second_phase(&mut self.core, request, created_fence, second)
+    }
+
+    /// Perform the global acquisition replay lookup before any authority,
+    /// policy, expiry, or profile evaluation. This read-only gate is the
+    /// service-side ordering backstop: an exact retry returns its durable
+    /// projection, a reused ID returns an opaque conflict, and only an absent
+    /// ID proceeds to semantic evaluation and the normal write transaction.
+    /// The second lookup inside [`begin_acquire`] remains mandatory for races.
+    pub(crate) fn replay_acquire_before_authorization(
+        &mut self,
+        request: &IdentityLeaseRequest,
+        caller: &CallerSubject,
+        host: &HostIdentity,
+    ) -> Result<Option<IdentityLeaseResponse>, StoreError> {
+        let cleanup_deferred = self.core.has_cleanup_deferred();
+        let transaction = self
+            .core
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        let Some(binding) = load::replay_binding_by_client_request(
+            &transaction,
+            request.client_request_id.as_str(),
+        )?
+        else {
+            transaction
+                .commit()
+                .map_err(|_| StoreError::DatabaseUnavailable)?;
+            return Ok(None);
+        };
+        let canonical = canonical_request(request)?;
+        let digest = Sha256Digest::hash(&canonical).to_string();
+        if binding.digest.as_deref() != Some(digest.as_bytes())
+            || binding.canonical.as_deref() != Some(canonical.as_slice())
+            || binding.caller.as_deref() != Some(caller.as_str().as_bytes())
+            || binding.host.as_deref() != Some(host.as_str().as_bytes())
+        {
+            return Err(StoreError::IdempotencyConflict);
+        }
+        if cleanup_deferred {
+            transaction
+                .commit()
+                .map_err(|_| StoreError::DatabaseUnavailable)?;
+            return Err(StoreError::RecoveryRequired);
+        }
+        let replay =
+            load::replay_by_client_request(&transaction, request.client_request_id.as_str())?
+                .ok_or(StoreError::IntegrityCheckFailed)?;
+        let status = replay.loaded.lease.status();
+        let snapshot = replay.loaded.snapshot.clone();
+        let outcome = outcome_from_loaded(replay.loaded)?;
+        transaction
+            .commit()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        match status {
+            LeaseStatus::Requested => self.core.validate_lease_fence(&snapshot)?,
+            LeaseStatus::Active | LeaseStatus::Renewing | LeaseStatus::Error => {
+                let _ = self
+                    .core
+                    .validate_lease_authority_guards(snapshot.lease_id(), &snapshot)?;
+            }
+            LeaseStatus::Refused
+            | LeaseStatus::Closed
+            | LeaseStatus::Revoked
+            | LeaseStatus::Expired => {}
+        }
+        Ok(Some(outcome.response().clone()))
     }
 
     #[cfg(test)]

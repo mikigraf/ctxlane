@@ -129,6 +129,7 @@ fn frozen_v2_one_two_and_three_live_histories_migrate_unchanged_then_release_ato
             &fixture.paths,
             &fixture.profile.installation,
             &stamp("2026-08-22T10:01:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("legacy blocked open: {error:?}"));
         assert_eq!(rows(&blocked), seeded, "count={count}");
@@ -136,7 +137,7 @@ fn frozen_v2_one_two_and_three_live_histories_migrate_unchanged_then_release_ato
             blocked
                 .test_connection()
                 .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)),
-            Ok(3)
+            Ok(4)
         );
         assert!(matches!(
             blocked.into_ready(&stamp("2026-08-22T10:01:01Z")),
@@ -147,6 +148,7 @@ fn frozen_v2_one_two_and_three_live_histories_migrate_unchanged_then_release_ato
             &fixture.paths,
             &fixture.profile.installation,
             &stamp("2026-08-22T10:02:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("legacy recovery open: {error:?}"));
         let result = recovering

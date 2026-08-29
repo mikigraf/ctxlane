@@ -17,7 +17,7 @@ use rusqlite::{
 use crate::{automation::lease::ServiceClockGeneration, config::validate_sensitive_file};
 
 use super::{
-    StoreError,
+    ServiceStartEvidence, StoreError,
     ids::{COLLISION_RETRIES, SERVICE_PREFIX, random_id},
     records::StoredTimestamp,
 };
@@ -183,6 +183,7 @@ pub(super) fn verify_integrity(connection: &Connection) -> Result<(), StoreError
 
 pub(super) fn insert_service_generation(
     connection: &mut Connection,
+    evidence: &ServiceStartEvidence,
     now: &StoredTimestamp<'_>,
 ) -> Result<ServiceClockGeneration, StoreError> {
     let transaction = connection
@@ -194,8 +195,14 @@ pub(super) fn insert_service_generation(
             "INSERT INTO service_generations (
                 service_instance_id, boot_identity, start_outcome,
                 started_at_utc, started_at_seconds, started_at_nanos
-             ) VALUES (?1, NULL, 'RECOVERY_INCOMPLETE', ?2, ?3, ?4)",
-            params![service_id, now.wire, now.seconds, now.nanos],
+             ) VALUES (?1, ?2, 'RECOVERY_INCOMPLETE', ?3, ?4, ?5)",
+            params![
+                service_id,
+                evidence.canonical(),
+                now.wire,
+                now.seconds,
+                now.nanos
+            ],
         )
         .map_err(|_| StoreError::DatabaseUnavailable)?;
     let raw = transaction.last_insert_rowid();

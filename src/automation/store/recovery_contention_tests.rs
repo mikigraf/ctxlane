@@ -226,6 +226,7 @@ fn recovery_fence_busy_keeps_terminal_candidate_exact_then_retries() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:00:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("open: {error:?}"))
     .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -277,6 +278,7 @@ fn recovery_fence_busy_keeps_terminal_candidate_exact_then_retries() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:01:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("recovering open: {error:?}"));
     let before = projection(&recovering);
@@ -384,6 +386,7 @@ fn resolved_terminal_without_a_recovered_fence_fails_closed() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:00:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("open: {error:?}"))
     .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -424,6 +427,7 @@ fn resolved_terminal_without_a_recovered_fence_fails_closed() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:01:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("recovering open: {error:?}"));
     assert!(matches!(
@@ -465,6 +469,7 @@ fn recovery_fences_every_same_uid_blocker_alias_before_terminalizing_one() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:00:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("alias open: {error:?}"))
     .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -515,6 +520,7 @@ fn recovery_fences_every_same_uid_blocker_alias_before_terminalizing_one() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:01:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("alias recovery open: {error:?}"));
     let before = blocker_projection(&recovering);
@@ -582,6 +588,7 @@ fn mixed_provider_blocker_set_fails_before_alias_or_database_mutation() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:00:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("mixed-provider open: {error:?}"))
     .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -632,6 +639,7 @@ fn mixed_provider_blocker_set_fails_before_alias_or_database_mutation() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:01:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("mixed-provider recovery open: {error:?}"));
     let before = blocker_projection(&recovering);

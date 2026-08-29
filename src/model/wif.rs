@@ -28,7 +28,23 @@ pub struct CodexWifConfig {
     pub allowed_workload_labels: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload_identity_context: Option<WorkloadIdentityContext>,
+    /// Operator-provisioned trust material for the Codex WIF issuer.  Missing
+    /// trust material is deliberately fail-closed at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<CodexWifTrustConfig>,
     pub minimum_codex_version: String,
+}
+
+/// Trust configuration for signed Codex WIF JWTs.
+///
+/// The public key is unpadded base64url for a 32-byte Ed25519 key.  This is
+/// configuration metadata only; the token itself is never stored here.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexWifTrustConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub ed25519_public_key: String,
 }
 
 /// Optional non-authoritative attribution passed to the official Codex CLI.
@@ -104,6 +120,9 @@ impl CodexWifConfig {
         if let Some(context) = &self.workload_identity_context {
             context.validate(id)?;
         }
+        if let Some(trust) = &self.trust {
+            trust.validate(id)?;
+        }
         validate_codex_version(id, &self.minimum_codex_version)?;
         validate_token_path_shape(id, &self.identity_token_file)
     }
@@ -111,6 +130,14 @@ impl CodexWifConfig {
     pub(crate) fn validate_enrollment(&self, id: &ProfileId) -> Result<()> {
         self.validate(id)?;
         validate_wif_token_location(id, &self.identity_token_file)
+    }
+
+    /// Revalidate persisted WIF metadata at a runtime boundary without
+    /// probing the configured token path.  Configuration loading already
+    /// performs this check, but provider adapters must not rely on a caller
+    /// having done so before they are constructed.
+    pub(crate) fn validate_runtime_metadata(&self, id: &ProfileId) -> Result<()> {
+        self.validate(id)
     }
 }
 
@@ -179,8 +206,24 @@ impl fmt::Debug for CodexWifConfig {
                 "workload_identity_context_present",
                 &self.workload_identity_context.is_some(),
             )
+            .field("wif_trust_present", &self.trust.is_some())
             .field("minimum_codex_version", &self.minimum_codex_version)
             .finish()
+    }
+}
+
+impl CodexWifTrustConfig {
+    fn validate(&self, id: &ProfileId) -> Result<()> {
+        validate_metadata(id, "WIF trust issuer", &self.issuer)?;
+        validate_metadata(id, "WIF trust audience", &self.audience)?;
+        let decoded = super::wif_runtime::decode_base64url(&self.ed25519_public_key);
+        if decoded.as_deref().is_none_or(|key| key.len() != 32) {
+            return Err(invalid(
+                id,
+                "WIF trust Ed25519 public key must be unpadded base64url for exactly 32 bytes",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -213,6 +256,10 @@ fn validate_token_path_shape(id: &ProfileId, path: &std::path::Path) -> Result<(
 /// Runtime consumers must still canonicalize and re-check the actual workspace,
 /// ownership, mode, file type, freshness, and the validation-to-open race.
 pub(crate) fn validate_wif_token_location(id: &ProfileId, path: &std::path::Path) -> Result<()> {
+    // Keep this helper safe when a runtime boundary calls it directly rather
+    // than going through the enclosing WIF config validator.  This remains a
+    // pure shape/location check: it does not stat, open, or read the token.
+    validate_token_path_shape(id, path)?;
     if path
         .ancestors()
         .any(|ancestor| ancestor.join(".git").exists())
@@ -386,6 +433,7 @@ mod tests {
                 display_name: Some("Local-controller".to_owned()),
                 labels: BTreeMap::from([("pool".to_owned(), "trusted".to_owned())]),
             }),
+            trust: None,
             minimum_codex_version: "0.148.0".to_owned(),
         }
     }
@@ -459,5 +507,52 @@ mod tests {
                 .display_name = Some(invalid.to_owned());
             assert!(config.validate(&id()).is_err());
         }
+    }
+
+    #[test]
+    fn codex_wif_trust_requires_strict_ed25519_key_material() {
+        let mut config = codex();
+        config.trust = Some(CodexWifTrustConfig {
+            issuer: "https://issuer.example".to_owned(),
+            audience: "ctxlane".to_owned(),
+            ed25519_public_key: super::super::wif_runtime::encode_base64url(&[7; 32]),
+        });
+        assert!(config.validate(&id()).is_ok());
+
+        config
+            .trust
+            .as_mut()
+            .unwrap_or_else(|| panic!("trust"))
+            .ed25519_public_key = "not-base64url".to_owned();
+        assert!(config.validate(&id()).is_err());
+
+        config
+            .trust
+            .as_mut()
+            .unwrap_or_else(|| panic!("trust"))
+            .ed25519_public_key = super::super::wif_runtime::encode_base64url(&[7; 31]);
+        assert!(config.validate(&id()).is_err());
+    }
+
+    #[test]
+    fn codex_wif_token_source_requires_absolute_path_outside_git_worktrees() {
+        let mut config = codex();
+        config.identity_token_file = PathBuf::from("identity.jwt");
+        assert!(config.validate(&id()).is_err());
+        assert!(validate_wif_token_location(&id(), &config.identity_token_file).is_err());
+
+        config.identity_token_file = PathBuf::from("/run/ctxlane/../identity.jwt");
+        assert!(config.validate(&id()).is_err());
+
+        let repository = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        std::fs::create_dir(repository.path().join(".git"))
+            .unwrap_or_else(|error| panic!("git marker: {error}"));
+        let repository_token = repository.path().join("identity.jwt");
+        config.identity_token_file = repository_token;
+        assert!(config.validate(&id()).is_ok());
+        assert!(config.validate_enrollment(&id()).is_err());
+
+        config.identity_token_file = PathBuf::from("/run/ctxlane/identity.jwt");
+        assert!(config.validate_enrollment(&id()).is_ok());
     }
 }

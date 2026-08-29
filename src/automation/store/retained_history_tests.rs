@@ -69,6 +69,7 @@ fn readiness_is_integrity_failure(fixture: &Fixture, before: &DurableProjection)
             &fixture.paths,
             &fixture.profile.installation,
             &stamp("2026-09-10T10:00:01Z"),
+            super::ServiceStartEvidence::test_fixture(),
         ),
         Err(StoreError::IntegrityCheckFailed)
     ));
@@ -128,13 +129,26 @@ fn forged_exited_process_tuple_blocks_prune_and_readiness_without_mutation() {
         "2026-09-04T10:00:00Z",
         "2026-08-22T10:00:06Z",
     );
-    store
-        .test_connection()
+    let connection = store.test_connection();
+    let trigger_sql = connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='lease_processes_format1_legacy_transition'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_else(|error| panic!("read trigger: {error}"));
+    connection
+        .execute("DROP TRIGGER lease_processes_format1_legacy_transition", [])
+        .unwrap_or_else(|error| panic!("drop trigger: {error}"));
+    connection
         .execute(
             "UPDATE lease_processes SET ended_at_seconds = 1787392806",
             [],
         )
         .unwrap_or_else(|error| panic!("forge process history: {error}"));
+    connection
+        .execute_batch(&trigger_sql)
+        .unwrap_or_else(|error| panic!("recreate trigger: {error}"));
     let before = process_projection(&store);
     assert_eq!(
         store.prune_retained(&stamp("2026-09-10T10:00:00Z")),

@@ -50,6 +50,7 @@ impl Fixture {
             &self.paths,
             &self.profile.installation,
             &stamp("2026-08-22T10:00:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("open: {error:?}"))
         .into_ready(&stamp("2026-08-22T10:00:01Z"))

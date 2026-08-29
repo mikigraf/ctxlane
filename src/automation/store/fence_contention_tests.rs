@@ -42,6 +42,7 @@ impl Fixture {
             &self.paths,
             &self.profile.installation,
             &stamp("2026-08-22T10:00:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("open: {error:?}"))
         .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -167,7 +168,8 @@ fn recovery_open_reports_busy_before_generation_write_then_retries() {
         RecoveringStore::open(
             &fixture.paths,
             &fixture.profile.installation,
-            &stamp("2026-08-22T10:00:03Z")
+            &stamp("2026-08-22T10:00:03Z"),
+            super::ServiceStartEvidence::test_fixture()
         ),
         Err(StoreError::ServiceBusy)
     ));
@@ -186,6 +188,7 @@ fn recovery_open_reports_busy_before_generation_write_then_retries() {
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:00:04Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("retry open: {error:?}"));
     let advanced: i64 = recovered

@@ -10,6 +10,8 @@ pub const IDENTITY_LEASE_REQUEST_SCHEMA: &str = "ctxlane.identity-lease-request/
 pub const IDENTITY_LEASE_SCHEMA: &str = "ctxlane.identity-lease/v1";
 pub const WORK_ORDER_AUTHORIZATION_SCHEMA: &str = "ctxlane.work-order-authorization/v1";
 pub const READINESS_SCHEMA: &str = "ctxlane.automation-readiness/v1";
+/// Versioned, body-free service observability projection.
+pub const SERVICE_METRICS_SCHEMA: &str = "ctxlane.service-metrics/v1";
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum ContractValidationError {

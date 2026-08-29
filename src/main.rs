@@ -9,6 +9,9 @@ use ctxlane::{
     config::AppPaths,
 };
 
+#[cfg(not(target_os = "linux"))]
+use ctxlane::cli::{Command, McpCommand};
+
 fn main() {
     match run() {
         Ok(code) => std::process::exit(code),
@@ -21,6 +24,24 @@ fn main() {
 
 fn run() -> ctxlane::Result<i32> {
     let cli = Cli::parse();
+
+    // Unsupported MCP transport must fail before any path discovery, binary
+    // override, migration guard, authority, credential, or store work. The
+    // Linux connector performs its own authenticated socket setup later;
+    // this early branch is only the platform boundary.
+    #[cfg(not(target_os = "linux"))]
+    if let Some(Command::Mcp(args)) = cli.command.as_ref() {
+        let McpCommand::Serve(serve) = &args.command;
+        if !serve.stdio {
+            return Err(ctxlane::Error::InvalidInput(
+                "MCP serving requires the explicit `--stdio` transport".to_owned(),
+            ));
+        }
+        return Err(ctxlane::Error::PolicyRefused(
+            "MCP automation is unsupported on this platform".to_owned(),
+        ));
+    }
+
     set_binary_overrides(BinaryOverrides {
         claude: cli.claude_bin.clone(),
         codex: cli.codex_bin.clone(),

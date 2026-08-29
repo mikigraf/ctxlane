@@ -3,6 +3,7 @@ use std::{
     os::fd::{AsFd, AsRawFd},
 };
 
+use nix::sys::socket::send;
 use nix::sys::socket::{ControlMessageOwned, MsgFlags, UnixCredentials, recvmsg};
 use rustix::{
     io::{FdFlags, fcntl_getfd},
@@ -62,6 +63,33 @@ impl<Fd: AsFd> LinuxAuthenticatedChannel<Fd> {
             AuthenticationAssurance::LinuxMessageAuthenticated,
             authority,
         )
+    }
+
+    /// Send one bounded response record on the already-authenticated channel.
+    ///
+    /// SOCK_SEQPACKET preserves the response boundary; a partial send or an
+    /// oversized/empty record is refused rather than silently reframed.
+    pub(crate) fn send_message(
+        &self,
+        authority: &PreparedAuthority,
+        payload: &[u8],
+    ) -> Result<(), AttestationError> {
+        let maximum = usize::try_from(authority.service_limits().max_frame_bytes)
+            .map_err(|_| AttestationError::CallerAuthenticationFailed)?;
+        if payload.is_empty() || payload.len() > maximum || maximum > MAX_HARD_FRAME_BYTES {
+            return Err(AttestationError::CallerAuthenticationFailed);
+        }
+        self.caller.revalidate(authority)?;
+        let sent = send(
+            self.socket.as_fd().as_raw_fd(),
+            payload,
+            MsgFlags::MSG_NOSIGNAL,
+        )
+        .map_err(|_| AttestationError::CallerAuthenticationFailed)?;
+        if sent != payload.len() {
+            return Err(AttestationError::CallerAuthenticationFailed);
+        }
+        self.caller.revalidate(authority)
     }
 }
 

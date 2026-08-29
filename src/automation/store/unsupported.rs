@@ -17,7 +17,8 @@ use crate::{
 
 use super::{
     AuthenticatedRequestControl, BeginAcquireResult, CapacityReleaseResult, CommittedMutation,
-    PruneResult, RecoveryMutationResult, RecoveryPage, RecoveryPageRequest, StoreError,
+    PruneResult, RecoveryMutationResult, RecoveryPage, RecoveryPageRequest, ServiceStartEvidence,
+    StoreError,
 };
 
 pub(crate) struct RecoveringStore {
@@ -32,6 +33,7 @@ impl RecoveringStore {
         _paths: &AppPaths,
         _installation_uid: &InstallationUid,
         _now: &UtcTimestamp,
+        _evidence: ServiceStartEvidence,
     ) -> Result<Self, StoreError> {
         Err(StoreError::UnsupportedPlatform)
     }
@@ -71,21 +73,95 @@ impl RecoveringStore {
     ) -> Result<RecoveryMutationResult, StoreError> {
         Err(StoreError::UnsupportedPlatform)
     }
+
+    pub(in crate::automation::store) fn record_process_recovery_proof(
+        &mut self,
+        _proof: &super::process_journal_types::recovery::RecoveryInspectionProof,
+    ) -> Result<super::process_journal_types::recovery::CommittedProcessRecovery, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
 }
 
 impl ReadyStore {
+    pub(crate) const fn health_projection(&self) -> super::ReadyStoreHealth {
+        super::ReadyStoreHealth {
+            store_available: false,
+            recovery_complete: false,
+        }
+    }
+
+    pub(crate) fn fixed_harness_has_exited(
+        _held: &mut super::HeldFixedHarness,
+    ) -> Result<bool, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_fixed_harness_authenticated(
+        &mut self,
+        _lease_id: &LeaseId,
+        _caller: &CallerSubject,
+        _host: &HostIdentity,
+        _policy: &EffectivePolicy,
+        _service_generation: ServiceClockGeneration,
+        _now: &ClockSample,
+        _execution_request_id: &super::ExecutionRequestId,
+    ) -> Result<super::FixedHarnessExecutionStatus, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_fixed_harness_session_authenticated(
+        &mut self,
+        _lease_id: &LeaseId,
+        _caller: &CallerSubject,
+        _host: &HostIdentity,
+        _policy: &EffectivePolicy,
+        _service_generation: ServiceClockGeneration,
+        _now: &ClockSample,
+        _execution_request_id: &super::ExecutionRequestId,
+    ) -> Result<super::FixedHarnessAdmission, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn finish_fixed_harness(
+        &mut self,
+        _held: &mut super::HeldFixedHarness,
+        _now: &ClockSample,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn replay_acquire_before_authorization(
+        &mut self,
+        _request: &crate::automation::contracts::IdentityLeaseRequest,
+        _caller: &crate::automation::contracts::CallerSubject,
+        _host: &crate::automation::contracts::HostIdentity,
+    ) -> Result<Option<crate::automation::contracts::IdentityLeaseResponse>, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
     #[must_use]
     pub(crate) const fn service_clock_generation(&self) -> ServiceClockGeneration {
         ServiceClockGeneration::from_value(0)
     }
 
-    pub(in crate::automation::store) fn begin_acquire(
+    pub(crate) fn begin_acquire(
         &mut self,
         _request: &IdentityLeaseRequest,
         _caller: &CallerSubject,
         _host: &HostIdentity,
         _issuance_clock: &ClockSample,
     ) -> Result<BeginAcquireResult, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn inspect_authenticated(
+        &mut self,
+        _lease_id: &LeaseId,
+        _caller: &CallerSubject,
+        _host: &HostIdentity,
+    ) -> Result<super::LeaseInspection, StoreError> {
         Err(StoreError::UnsupportedPlatform)
     }
 
@@ -202,6 +278,70 @@ impl ReadyStore {
     ) -> Result<PruneResult, StoreError> {
         Err(StoreError::UnsupportedPlatform)
     }
+
+    pub(in crate::automation::store) fn prepare_execution(
+        &mut self,
+        _input: &super::process_journal_types::ExecutionPreparationInput<'_>,
+    ) -> Result<
+        CommittedMutation<super::process_journal_types::ExecutionPreparationOutcome>,
+        StoreError,
+    > {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(in crate::automation::store) fn record_starting(
+        &mut self,
+        _prepared: &mut super::process_journal_types::PreparedExecution,
+        _evidence: &super::process_journal_types::ProcessBirthEvidence,
+    ) -> Result<super::process_journal_types::StartingExecution, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(in crate::automation::store) fn record_running(
+        &mut self,
+        _starting: &mut super::process_journal_types::StartingExecution,
+        _control: &LeaseControl<'_>,
+        _current_policy: &EffectivePolicy,
+        _handshake: &super::process_journal_types::HarnessHandshakeEvidence,
+        _now: &ClockSample,
+    ) -> Result<CommittedMutation<super::process_journal_types::RunningExecution>, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(in crate::automation::store) fn record_heartbeat(
+        &mut self,
+        _running: &mut super::process_journal_types::RunningExecution,
+        _evidence: &super::process_journal_types::HarnessHeartbeatEvidence,
+        _now: &ClockSample,
+    ) -> Result<super::process_journal_types::HeartbeatOutcome, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(in crate::automation::store) fn request_stop_starting(
+        &mut self,
+        _token: &mut super::process_journal_types::StartingExecution,
+        _disposition: &super::process_journal_types::ProcessStopDisposition,
+        _now: &ClockSample,
+    ) -> Result<super::process_journal_types::CommittedStop, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(in crate::automation::store) fn request_stop_running(
+        &mut self,
+        _token: &mut super::process_journal_types::RunningExecution,
+        _disposition: &super::process_journal_types::ProcessStopDisposition,
+        _now: &ClockSample,
+    ) -> Result<super::process_journal_types::CommittedStop, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(in crate::automation::store) fn record_verified_exit(
+        &mut self,
+        _stop: &mut super::process_journal_types::CommittedStop,
+        _proof: &super::process_journal_types::exit::VerifiedProcessExit,
+    ) -> Result<super::process_journal_types::exit::CommittedProcessExit, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
 }
 
 #[cfg(test)]
@@ -222,7 +362,12 @@ mod tests {
             .unwrap_or_else(|error| panic!("timestamp: {error:?}"));
 
         assert!(matches!(
-            RecoveringStore::open(&paths, &installation, &now),
+            RecoveringStore::open(
+                &paths,
+                &installation,
+                &now,
+                ServiceStartEvidence::test_fixture()
+            ),
             Err(StoreError::UnsupportedPlatform)
         ));
         assert!(!untouched.exists());

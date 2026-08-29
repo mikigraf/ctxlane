@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, fmt};
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -12,24 +13,27 @@ const MAX_CONCURRENT_LEASES: u32 = 64;
 const MAX_ENVIRONMENTS: usize = 32;
 const MAX_CALLER_SUBJECTS: usize = 64;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
+#[clap(rename_all = "kebab-case")]
 pub enum AutomationRole {
     Implementer,
     LocalReviewer,
     PrReviewer,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
+#[clap(rename_all = "kebab-case")]
 pub enum AutomationConcurrencyMode {
     #[default]
     Exclusive,
     Shared,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
+#[clap(rename_all = "kebab-case")]
 pub enum SharedStateIsolationRequirement {
     Stateless,
     PerLeaseIsolated,
@@ -58,7 +62,7 @@ pub struct AutomationPolicy {
 
 /// Secret-free profile metadata safe for future automation control surfaces.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutomationProfileView {
     pub profile_uid: ProfileUid,

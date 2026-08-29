@@ -28,6 +28,8 @@ pub(super) mod audit;
 mod global_audit;
 #[path = "load/history.rs"]
 mod history;
+#[path = "load/process_v4.rs"]
+mod process_v4;
 
 pub(super) struct LoadedLease {
     pub(super) lease: Lease,
@@ -48,6 +50,17 @@ pub(super) struct LoadedReplay {
     pub(super) caller: CallerSubject,
     pub(super) host: HostIdentity,
     pub(super) loaded: LoadedLease,
+}
+
+/// Raw replay bindings read before reconstructing any request, lease, clock,
+/// audit, or process state. The values intentionally remain unparsed so a
+/// foreign or changed replay can take the opaque conflict path even when the
+/// stored lease body is damaged.
+pub(super) struct RawReplayBinding {
+    pub(super) digest: Option<Vec<u8>>,
+    pub(super) canonical: Option<Vec<u8>>,
+    pub(super) caller: Option<Vec<u8>>,
+    pub(super) host: Option<Vec<u8>>,
 }
 
 struct LoadedRequest {
@@ -75,6 +88,31 @@ pub(super) fn replay_by_client_request(
         host: request.host,
         loaded,
     }))
+}
+
+pub(super) fn replay_binding_by_client_request(
+    transaction: &Transaction<'_>,
+    client_request_id: &str,
+) -> Result<Option<RawReplayBinding>, StoreError> {
+    transaction
+        .query_row(
+            "SELECT CAST(canonical_authority_digest AS BLOB),
+                    CAST(canonical_request AS BLOB),
+                    CAST(authenticated_caller AS BLOB),
+                    CAST(host_identity AS BLOB)
+             FROM lease_requests WHERE client_request_id = ?1",
+            [client_request_id],
+            |row| {
+                Ok(RawReplayBinding {
+                    digest: row.get(0)?,
+                    canonical: row.get(1)?,
+                    caller: row.get(2)?,
+                    host: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| StoreError::IntegrityCheckFailed)
 }
 
 pub(super) fn lease_by_id(
@@ -114,7 +152,7 @@ pub(super) fn validate_all_leases(transaction: &Transaction<'_>) -> Result<(), S
         let loaded = lease_for_request(transaction, &request)?;
         history::validate(transaction, &loaded)?;
     }
-    Ok(())
+    process_v4::validate(transaction)
 }
 
 fn request_by_client_id(
@@ -757,7 +795,6 @@ fn timestamp_nanos(value: &UtcTimestamp) -> Result<i128, StoreError> {
         .and_then(|seconds| seconds.checked_add(i128::from(timestamp.nanos)))
         .ok_or(StoreError::IntegrityCheckFailed)
 }
-
 fn validate_terminal_evidence(
     raw: &RawLease,
     status: LeaseStatus,

@@ -7,23 +7,42 @@ use crate::{automation::contracts::Sha256Digest, model::InstallationUid};
 use super::{
     StoreError,
     ids::{STORE_PREFIX, random_id},
+    load,
     records::StoredTimestamp,
 };
 
 pub(super) const APPLICATION_ID: i32 = 0x4354_584c;
-pub(super) const SCHEMA_VERSION: i32 = 3;
+pub(super) const SCHEMA_VERSION: i32 = 4;
 pub(super) const MIGRATION_V1_CHECKSUM: &str =
     "sha256:35180e832ffe3110fd4e52b5842828afdaeac4f1947909a8a36bd2f41e4ddba2";
 pub(super) const MIGRATION_V2_CHECKSUM: &str =
     "sha256:fc3f0897b18a4dd1d5d8e9edd0d8b536e5e474c0431da4f6f216972679919e84";
 pub(super) const MIGRATION_V3_CHECKSUM: &str =
     "sha256:cfef4f51f45f2d9d1a1d1d092782f5cf65bac066ac0f50dcc52380d4f6c19375";
+pub(super) const MIGRATION_V4_CHECKSUM: &str =
+    "sha256:b195330a8066b6ac7522f74d3716fe0c017532f6c7a4edf4ec7455344b8a0d44";
+const OPERATION_JOURNAL_CHECKSUM: &str =
+    "sha256:c50fa98afb9c736e57a571f485d0dd0f4744a12db2f8ecb0437dba62aeef5a81";
+const OPERATION_BINDING_CHECKSUM: &str =
+    "sha256:97a06030813e8113f440b097da44972eb66953229e4776d92e9c13d43b5cb9da";
 const MIGRATION_V1_NAME: &str = "lease-store-v1";
 const MIGRATION_V2_NAME: &str = "lease-store-v2-runtime-clocks";
 const MIGRATION_V3_NAME: &str = "lease-store-v3-capacity-retention-guards";
+const MIGRATION_V4_NAME: &str = "lease-store-v4-process-journal";
 const SCHEMA_V1: &str = include_str!("schema_v1.sql");
 const SCHEMA_V2: &str = include_str!("schema_v2.sql");
 const SCHEMA_V3: &str = include_str!("schema_v3.sql");
+const SCHEMA_V4: &str = concat!(
+    include_str!("schema_v4.sql"),
+    "\n",
+    include_str!("schema_v4_revisions.sql"),
+    "\n",
+    include_str!("schema_v4_writer_guards.sql"),
+    "\n",
+    include_str!("schema_v4_recovery_proofs.sql")
+);
+const OPERATION_JOURNAL_SCHEMA: &str = include_str!("schema_v4_operation_journal.sql");
+const OPERATION_BINDING_SCHEMA: &str = include_str!("schema_v4_operation_binding.sql");
 
 pub(super) fn migrate_and_bind(
     connection: &mut Connection,
@@ -66,6 +85,27 @@ pub(super) fn migrate_and_bind(
         verify_integrity(connection)?;
         verify_existing_version(connection, installation_uid, 2)?;
         apply_v3(connection, installation_uid, now)?;
+    }
+
+    if pragma_i32(connection, "user_version")? == 3 {
+        // Every v3 store — freshly upgraded or opened directly — is
+        // semantically qualified (every lease still reconstructs cleanly)
+        // before the v4 process journal is installed. A failed check leaves
+        // the frozen v3 installation untouched.
+        verify_integrity(connection)?;
+        verify_existing_version(connection, installation_uid, 3)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        load::validate_all_leases(&transaction)?;
+        transaction
+            .commit()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        apply_v4(connection, installation_uid, now)?;
+    }
+
+    if pragma_i32(connection, "user_version")? == SCHEMA_VERSION {
+        ensure_operation_journal(connection)?;
     }
 
     if pragma_i32(connection, "user_version")? != SCHEMA_VERSION {
@@ -183,6 +223,40 @@ fn apply_v3(
         now,
     )?;
     transaction
+        .pragma_update(None, "user_version", 3)
+        .map_err(|_| StoreError::DatabaseUnavailable)?;
+    verify_integrity(&transaction)?;
+    verify_existing_version(&transaction, installation_uid, 3)?;
+    transaction
+        .commit()
+        .map_err(|_| StoreError::DatabaseUnavailable)
+}
+
+fn apply_v4(
+    connection: &mut Connection,
+    installation_uid: &InstallationUid,
+    now: &StoredTimestamp<'_>,
+) -> Result<(), StoreError> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| StoreError::DatabaseUnavailable)?;
+    transaction
+        .execute_batch(SCHEMA_V4)
+        .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    transaction
+        .execute_batch(OPERATION_JOURNAL_SCHEMA)
+        .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    transaction
+        .execute_batch(OPERATION_BINDING_SCHEMA)
+        .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    insert_migration(
+        &transaction,
+        4,
+        MIGRATION_V4_NAME,
+        MIGRATION_V4_CHECKSUM,
+        now,
+    )?;
+    transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|_| StoreError::DatabaseUnavailable)?;
     verify_integrity(&transaction)?;
@@ -200,6 +274,16 @@ pub(super) fn test_apply_v3(
 ) -> Result<(), StoreError> {
     let stored = StoredTimestamp::from_utc(now)?;
     apply_v3(connection, installation_uid, &stored)
+}
+
+#[cfg(test)]
+pub(super) fn test_apply_v4(
+    connection: &mut Connection,
+    installation_uid: &InstallationUid,
+    now: &crate::automation::contracts::UtcTimestamp,
+) -> Result<(), StoreError> {
+    let stored = StoredTimestamp::from_utc(now)?;
+    apply_v4(connection, installation_uid, &stored)
 }
 
 fn insert_migration(
@@ -220,7 +304,7 @@ fn insert_migration(
         .map_err(|_| StoreError::DatabaseUnavailable)
 }
 
-fn verify_existing_version(
+pub(super) fn verify_existing_version(
     connection: &Connection,
     installation_uid: &InstallationUid,
     version: i32,
@@ -255,6 +339,7 @@ fn verify_migrations(connection: &Connection, version: i32) -> Result<(), StoreE
         (1, MIGRATION_V1_NAME, MIGRATION_V1_CHECKSUM),
         (2, MIGRATION_V2_NAME, MIGRATION_V2_CHECKSUM),
         (3, MIGRATION_V3_NAME, MIGRATION_V3_CHECKSUM),
+        (4, MIGRATION_V4_NAME, MIGRATION_V4_CHECKSUM),
     ];
     let mut statement = connection
         .prepare("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
@@ -294,6 +379,17 @@ fn verify_object_allowlist(connection: &Connection, version: i32) -> Result<(), 
     if version >= 3 {
         reference
             .execute_batch(SCHEMA_V3)
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    }
+    if version >= 4 {
+        reference
+            .execute_batch(SCHEMA_V4)
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        reference
+            .execute_batch(OPERATION_JOURNAL_SCHEMA)
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        reference
+            .execute_batch(OPERATION_BINDING_SCHEMA)
             .map_err(|_| StoreError::IntegrityCheckFailed)?;
     }
     if schema_objects(connection)? == schema_objects(&reference)? {
@@ -391,14 +487,53 @@ fn verify_embedded_checksums() -> Result<(), StoreError> {
         (SCHEMA_V1, MIGRATION_V1_CHECKSUM),
         (SCHEMA_V2, MIGRATION_V2_CHECKSUM),
         (SCHEMA_V3, MIGRATION_V3_CHECKSUM),
+        (SCHEMA_V4, MIGRATION_V4_CHECKSUM),
     ]
     .into_iter()
     .all(|(schema, checksum)| Sha256Digest::hash(schema.as_bytes()).to_string() == checksum);
-    if valid {
+    let journal_valid = Sha256Digest::hash(OPERATION_JOURNAL_SCHEMA.as_bytes()).to_string()
+        == OPERATION_JOURNAL_CHECKSUM;
+    let binding_valid = Sha256Digest::hash(OPERATION_BINDING_SCHEMA.as_bytes()).to_string()
+        == OPERATION_BINDING_CHECKSUM;
+    if valid && journal_valid && binding_valid {
         Ok(())
     } else {
         Err(StoreError::MigrationChecksumMismatch)
     }
+}
+
+fn ensure_operation_journal(connection: &mut Connection) -> Result<(), StoreError> {
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_schema
+                WHERE type = 'table' AND name = 'lifecycle_operation_journal'
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    if !exists {
+        connection
+            .execute_batch(OPERATION_JOURNAL_SCHEMA)
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    }
+    let binding_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_schema
+                WHERE type = 'table' AND name = 'lifecycle_operation_binding'
+            )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    if !binding_exists {
+        connection
+            .execute_batch(OPERATION_BINDING_SCHEMA)
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    }
+    Ok(())
 }
 
 fn pragma_i32(connection: &Connection, name: &str) -> Result<i32, StoreError> {

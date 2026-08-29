@@ -70,18 +70,38 @@ fn validate_exited_processes(
     snapshot: &LeaseSnapshot,
     lease_generation: ServiceClockGeneration,
 ) -> Result<(), StoreError> {
+    let user_version: i64 = transaction
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| StoreError::IntegrityCheckFailed)?;
+
+    if user_version <= 0 {
+        return Err(StoreError::IntegrityCheckFailed);
+    }
+
+    let query = if user_version >= 4 {
+        "SELECT process_id, service_generation, process_id_number, process_identity,
+                execution_handle, worker_identity, observed_fencing_generation,
+                launch_intent_at_utc, launch_intent_at_seconds, launch_intent_at_nanos,
+                started_at_utc, started_at_seconds, started_at_nanos,
+                stop_requested_at_utc, stop_requested_at_seconds,
+                stop_requested_at_nanos, ended_at_utc, ended_at_seconds,
+                ended_at_nanos, exit_code, record_format_version, exit_class
+         FROM lease_processes
+         WHERE lease_id = ?1 AND state = 'EXITED' ORDER BY process_id"
+    } else {
+        "SELECT process_id, service_generation, process_id_number, process_identity,
+                execution_handle, worker_identity, observed_fencing_generation,
+                launch_intent_at_utc, launch_intent_at_seconds, launch_intent_at_nanos,
+                started_at_utc, started_at_seconds, started_at_nanos,
+                stop_requested_at_utc, stop_requested_at_seconds,
+                stop_requested_at_nanos, ended_at_utc, ended_at_seconds,
+                ended_at_nanos, exit_code, 1 AS record_format_version, NULL AS exit_class
+         FROM lease_processes
+         WHERE lease_id = ?1 AND state = 'EXITED' ORDER BY process_id"
+    };
+
     let mut statement = transaction
-        .prepare(
-            "SELECT process_id, service_generation, process_id_number, process_identity,
-                    execution_handle, worker_identity, observed_fencing_generation,
-                    launch_intent_at_utc, launch_intent_at_seconds, launch_intent_at_nanos,
-                    started_at_utc, started_at_seconds, started_at_nanos,
-                    stop_requested_at_utc, stop_requested_at_seconds,
-                    stop_requested_at_nanos, ended_at_utc, ended_at_seconds,
-                    ended_at_nanos, exit_code
-             FROM lease_processes
-             WHERE lease_id = ?1 AND state = 'EXITED' ORDER BY process_id",
-        )
+        .prepare(query)
         .map_err(|_| StoreError::IntegrityCheckFailed)?;
     let rows = statement
         .query_map([lease_id.as_str()], RawExitedProcess::from_row)
@@ -107,6 +127,8 @@ struct RawExitedProcess {
     stop_requested_at: OptionalRawTimestamp,
     ended_at: OptionalRawTimestamp,
     exit_code: Option<i64>,
+    record_format_version: i64,
+    exit_class: Option<String>,
 }
 
 impl RawExitedProcess {
@@ -124,6 +146,8 @@ impl RawExitedProcess {
             stop_requested_at: optional_timestamp(row, 13)?,
             ended_at: optional_timestamp(row, 16)?,
             exit_code: row.get(19)?,
+            record_format_version: row.get(20)?,
+            exit_class: row.get(21)?,
         })
     }
 
@@ -146,11 +170,9 @@ impl RawExitedProcess {
                     .ok_or(StoreError::IntegrityCheckFailed)
             })
             .transpose()?;
-        if process_id_number.is_some() != self.process_identity.is_some()
-            || self.process_identity.as_ref().is_some_and(|value| {
-                value.contains('\0') || !(1..=256).contains(&value.chars().count())
-            })
-        {
+        if self.process_identity.as_ref().is_some_and(|value| {
+            value.contains('\0') || !(1..=256).contains(&value.chars().count())
+        }) {
             return Err(StoreError::IntegrityCheckFailed);
         }
         let execution_handle = self
@@ -172,9 +194,57 @@ impl RawExitedProcess {
             )
             .map_err(|_| StoreError::IntegrityCheckFailed)?;
         self.launch_intent_at.validate()?;
-        if self.started_at.validate()?.is_none() || self.ended_at.validate()?.is_none() {
-            return Err(StoreError::IntegrityCheckFailed);
+
+        match self.record_format_version {
+            1 => {
+                if self.exit_class.is_some() {
+                    return Err(StoreError::IntegrityCheckFailed);
+                }
+                if process_id_number.is_some() != self.process_identity.is_some() {
+                    return Err(StoreError::IntegrityCheckFailed);
+                }
+                self.started_at.validate()?;
+                if self.ended_at.validate()?.is_none() {
+                    return Err(StoreError::IntegrityCheckFailed);
+                }
+            }
+            2 => {
+                if self.process_identity.is_some() {
+                    return Err(StoreError::IntegrityCheckFailed);
+                }
+                let exit_class = self
+                    .exit_class
+                    .as_deref()
+                    .ok_or(StoreError::IntegrityCheckFailed)?;
+                if !matches!(
+                    exit_class,
+                    "NEVER_STARTED"
+                        | "LAUNCH_FAILED"
+                        | "GRACEFUL"
+                        | "TERMINATED"
+                        | "KILLED"
+                        | "LOST"
+                        | "WORKER_FAILED"
+                ) {
+                    return Err(StoreError::IntegrityCheckFailed);
+                }
+                let started_at_opt = self.started_at.validate()?;
+                if matches!(exit_class, "NEVER_STARTED" | "LAUNCH_FAILED") {
+                    if self.process_id_number.is_some() || started_at_opt.is_some() {
+                        return Err(StoreError::IntegrityCheckFailed);
+                    }
+                } else if self.process_id_number.is_none() {
+                    return Err(StoreError::IntegrityCheckFailed);
+                }
+                if self.ended_at.validate()?.is_none() {
+                    return Err(StoreError::IntegrityCheckFailed);
+                }
+            }
+            _ => {
+                return Err(StoreError::IntegrityCheckFailed);
+            }
         }
+
         self.stop_requested_at.validate()?;
         let _ = self.exit_code;
         Ok(())

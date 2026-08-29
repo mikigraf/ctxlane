@@ -2,9 +2,15 @@
 
 ## Status and release boundary
 
-This document is the Phase-0 security and architecture contract for evolving `ctxlane` into a local automation identity plane. Phase 0 defines authority, isolation, lifecycle, and integration ownership. The repository contains sealed implementation checkpoints for some contracts, but it does not yet connect or qualify a production authority path.
+This document is the Phase-0 security and architecture contract for evolving `ctxlane` into a local automation identity plane. Phase 0 defines authority, isolation, lifecycle, and integration ownership. The repository contains sealed implementation checkpoints and an explicitly unqualified service checkpoint, but it does not yet qualify a production authority path.
 
-The current `ctxlane` code remains a local account-isolation CLI and TUI. It does not yet provide a supported production MCP server, authenticated lease service or listener, complete durable lease recovery, or lease-enforced structured provider harness. A sealed crate-internal authority checkpoint validates an operator-owned file, implements strict canonical Ed25519 work-order proof verification, and produces platform-specific caller evidence. A separate sealed schema-v3 SQLite foundation implements store-private request/replay, lease-lifecycle, four-dimensional capacity, audit, retention-pruning, and terminal-only recovery mechanics on Linux/macOS local filesystems. The two foundations are unwired: neither is a service, neither is reachable from an ordinary command, and neither grants lease, session, execution, or production authority. The store does not prove current policy or controller-configuration freshness and has no process writer or reconciler. `--trusted-runner` remains a backwards-compatible assertion for existing CLI flows and never grants production automation authority. Production automation identity-plane use is blocked until the later implementation phases and their Linux-native, controller-integration, failure-injection, recovery, credential-search, and negative-security tests pass.
+The current `ctxlane` code remains a local account-isolation CLI and TUI plus an explicitly unqualified service checkpoint. It does not yet provide a supported production MCP server, complete durable lease recovery, readiness qualification, or lease-enforced structured provider harness. A sealed crate-internal authority checkpoint validates an operator-owned file, implements strict canonical Ed25519 work-order proof verification, and produces platform-specific caller evidence. A separate sealed schema-v4 SQLite foundation implements store-private request/replay, lease-lifecycle, four-dimensional capacity, audit, retention-pruning, process journaling, and recovery mechanics on Linux/macOS local filesystems. The explicit Linux-only `ctxlane service start/status/stop` surface now composes the owner-private authority/store/listener only on a qualified service path; stale markers, unqualified authority, and unsupported targets remain fail-closed. Its bounded MCP dispatcher, authenticated record receiver, and STDIO connector are implemented in the service composition, but remain unqualified. Authenticated acquisition has an explicit operator-owned activation-resolver seam; the shipped runtime has no resolver and atomically terminalizes an otherwise valid request as `profile-not-ready` instead of exposing an unresolved lease as authority. A crate-private fixed-fake harness boundary accepts only the existing sealed store admission token, preserves `Prepared` versus `AlreadyJournaled`, binds service/fencing/policy/request digests, rejects stale or mismatched evidence, and supports deterministic in-process cancellation. The bridge launches only a credential-free `/bin/sleep` process with cleared environment and null stdio, retains it through controlled shutdown, polls unexpected child exits into a worker-failed terminal record, and reports no production qualification; it is not a production provider harness or sandbox. The optional `ctxlane mcp serve --stdio` command remains only a transport connector to a future operator-owned authenticated socket; it is not an authority source and does not grant lease, lifecycle, or provider authority. Production automation identity-plane use is blocked until the later implementation phases and their Linux-native, controller-integration, failure-injection, recovery, credential-search, and negative-security tests pass.
+
+The current checkpoint also contains a Linux-only fixed-process qualification
+boundary and a store-private adapter that records non-secret birth evidence.
+That child is deliberately a fixed `/bin/sleep` process, not a provider
+harness, and no service path can launch it without a future readiness and
+operation-replay proof.
 
 The production contract is:
 
@@ -40,8 +46,10 @@ standalone and available, and no ordinary command opens or repairs automation
 service or lease-database state.
 
 The authority checkpoint has a separate read-only path,
-`config/automation-authority.toml`. Its crate-internal loader is intended solely
-for a future explicit service and has no current non-test call site. The loader
+`config/automation-authority.toml`. `ctxlane automation status` may report only
+whether that path is present; it never reads or displays its contents. Its
+crate-internal loader is used only by the explicit, unqualified service
+checkpoint and has no production-qualified call site. The loader
 accepts only its closed version 1 and at most 1 MiB, requires an owner-private
 regular file and trusted path, refuses links and unsafe mutation, binds the
 prepared state to the expected installation UID and configured host identity,
@@ -69,14 +77,21 @@ release archives:
 - [Signed work-order authorization v1](../schemas/ctxlane.work-order-authorization.v1.schema.json)
 - [Identity-lease request v1](../schemas/ctxlane.identity-lease-request.v1.schema.json)
 - [Identity lease v1](../schemas/ctxlane.identity-lease.v1.schema.json)
+- [Capability-free MCP lease view v1](../schemas/ctxlane.lease-view.v1.schema.json)
+- [Lease inspect parameters v1](../schemas/ctxlane.identity-lease-inspect.v1.schema.json)
+- [Lease renew parameters v1](../schemas/ctxlane.identity-lease-renew.v1.schema.json)
+- [Lease renew acknowledgement v1](../schemas/ctxlane.identity-lease-renew-acknowledgement.v1.schema.json)
+- [Lease revoke parameters v1](../schemas/ctxlane.identity-lease-revoke.v1.schema.json)
+- [Lease close parameters v1](../schemas/ctxlane.identity-lease-close.v1.schema.json)
 - [Automation readiness v1](../schemas/ctxlane.automation-readiness.v1.schema.json)
 - [Automation error v1](../schemas/ctxlane.automation-error.v1.schema.json)
 
 [Schema rules](../schemas/README.md) define canonical request hashing, signed
 work-order bytes, compatibility, and the secret boundary. Publication makes
 the contracts reviewable. The sealed verifier now checks the canonical signed
-authorization primitive, but the current binary does not serve these schemas
-or turn a verified proof into lease or execution authority.
+authorization primitive, and the current authenticated service serves bounded
+projections; it does not turn a verified proof into production-qualified lease
+or execution authority.
 
 ## Product boundary
 
@@ -145,7 +160,7 @@ The provider harness is trusted and may receive the model-provider credential. T
 
 ### Phase-0 topology decisions
 
-- The existing `ctxlane` binary will host the future service and MCP adapter modes. Phase 0 does not introduce a separate service executable.
+- The existing `ctxlane` binary hosts the explicit service and MCP adapter modes. The current service startup gate remains fail-closed, and Phase 0 does not introduce a separate service executable.
 - One future host service must support multiple independently authenticated controllers. Every controller receives its own caller identity and authorization scope; controller concurrency never falls back to the global active context or directory bindings.
 - Linux is the only production automation platform. macOS is supported for local development and contract testing only. Windows and all other unsupported automation service, MCP, lease, and execution entry points must refuse before credential access, harness launch, network activity, or authority-bearing state mutation. Existing interactive behavior remains separate.
 - Production STDIO MCP is framing, not authentication. The allowlisted adapter must open the fixed operator-owned service channel itself after exec, or connect immediately before exec without changing PID. A supervisor-created connected descriptor delegated from a different opener is rejected because opener and record credentials differ. No delegation protocol exists. The adapter must not discover an ambient untrusted socket, trust environment-supplied identity, infer authority from parentage, or fall back to an unauthenticated in-process lease service.
@@ -157,7 +172,12 @@ This is the target service authority matrix. The current sealed authority and
 attestation values are evidence objects only: Linux connection-origin evidence
 is verifier-ineligible, only the sealed payload-bound authenticated-message
 evidence is verifier-eligible, macOS evidence is explicitly development
-unqualified, and no listener or lease-authority consumer exists.
+unqualified. The explicit Linux service opens the listener only after the
+owner-controlled authority and Linux peer-policy checks pass. Its service and
+MCP composition remains an unqualified integration checkpoint: private Linux
+lifecycle mutation is journal-wired behind the authenticated channel, public
+MCP lifecycle remains refusal-only, and no lease-enforced provider harness is
+provided.
 
 | Actor or input | Authentication or trust basis | Permitted authority | Explicitly denied authority |
 | --- | --- | --- | --- |
@@ -197,8 +217,10 @@ still-live opener; rejects missing, duplicate, changed, or unknown ancillary
 data; closes and rejects every delivered `SCM_RIGHTS` descriptor; and
 revalidates the opener before and after receipt. Its non-cloneable evidence owns
 the exact payload and binds that payload digest to the retained connection
-evidence. Only this message evidence is Linux verifier-eligible. It remains
-crate-internal and unwired.
+evidence. Only this message evidence is Linux verifier-eligible. The receiver
+remains crate-internal; its explicit service consumer is implemented and admits
+the listener only after the configured checks pass. It remains an unqualified
+integration checkpoint rather than production authority.
 
 Every future production controller channel must additionally satisfy all of
 these checks:
@@ -218,9 +240,9 @@ For production STDIO, the allowlisted adapter must open the fixed private servic
 
 The sealed authority loader stores only prepared operator-approved Ed25519 public verification keys. It requires exact lowercase `ed25519:` public-key encoding, rejects weak keys, requires every unique key ID to be referenced by at least one exact controller scope, and never loads a private signing key. Signing private keys remain with the operator's chosen signing system and never enter `ctxlane`.
 
-A lease request carries a versioned signed work-order digest reference. Its canonical signed envelope binds the signing-key ID, client request ID, tenant, work-order ID and digest, run and attempt IDs, role, provider, immutable profile UID and explicit display alias, repository/workspace identity, environment, validity bounds, maximum TTL/session authority, and schema version. Changing any bound value invalidates the signature. The internal verifier reuses the published canonical signature message, accepts only the canonical 64-byte unpadded base64url signature form, uses strict Ed25519 verification, enforces validity plus every configured authorization key/scope and TTL/session ceiling, and collapses key, signature, and authorization failures into one redacted error. Its unforgeable result remains bound to the current authority configuration, authenticated message, host, assurance, and payload-specific attestation binding. It is crate-private and unwired, and it cannot itself issue or activate a lease. A future service must parse the authorization from those same authenticated payload bytes; passing a separately sourced authorization would break the binding. The explicitly unqualified macOS local-development message and the sealed Linux authenticated-message evidence are verifier-eligible; Linux connection-origin evidence is rejected.
+A lease request carries a versioned signed work-order digest reference. Its canonical signed envelope binds the signing-key ID, client request ID, tenant, work-order ID and digest, run and attempt IDs, role, provider, immutable profile UID and explicit display alias, repository/workspace identity, environment, validity bounds, maximum TTL/session authority, and schema version. Changing any bound value invalidates the signature. The internal verifier reuses the published canonical signature message, accepts only the canonical 64-byte unpadded base64url signature form, uses strict Ed25519 verification, enforces validity plus every configured authorization key/scope and TTL/session ceiling, and collapses key, signature, and authorization failures into one redacted error. Its unforgeable result remains bound to the current authority configuration, authenticated message, host, assurance, and payload-specific attestation binding. The explicit service consumes this verified result for one bounded acquisition request; it remains crate-private and does not itself provide production lifecycle, execution, or provider authority. The service parses the authorization from those same authenticated payload bytes; passing a separately sourced authorization would break the binding. The explicitly unqualified macOS local-development message and the sealed Linux authenticated-message evidence are verifier-eligible; Linux connection-origin evidence is rejected.
 
-The parsed top-level `client_request_id` is a service-global replay key. After strict decoding and transport authentication, the service looks it up under the global idempotency lock before semantic evaluation. The first request durably records its canonical request digest and authenticated caller, host, and authority binding. An exact retry returns the same lease result only when every recorded value matches. A changed request or cross-caller or cross-host reuse returns the pre-lease `idempotency-conflict` error with no lease ID and no disclosure about an existing request or lease. The signed envelope contains the same ID as an authority gate. A fresh top-level ID paired with an envelope that signs another ID can create a durable `work-order-authorization-mismatch` refusal, but it cannot create additional authority. These rules are controller-neutral and would apply equally to future standalone automation and optional controller integrations.
+The parsed top-level `client_request_id` is a service-global replay key. After strict decoding and transport authentication, the service looks it up under the global idempotency lock before semantic evaluation. The v1-v4 request record durably records its canonical request digest and authenticated caller and host; the sealed lifecycle-operation journal separately records renew, revoke, and close reservations/results and refuses pending or conflicting retries. An exact retry returns the recorded lease or lifecycle receipt only when every recorded binding matches. A changed request or cross-caller or cross-host reuse returns the pre-lease `idempotency-conflict` error with no lease ID and no disclosure about an existing request or lease. Production qualification still requires binding the operation replay record to the current authority/controller configuration epoch before enabling a real provider harness. The signed envelope contains the same ID as an authority gate. A fresh top-level ID paired with an envelope that signs another ID can create a durable `work-order-authorization-mismatch` refusal, but it cannot create additional authority. These rules are controller-neutral and would apply equally to future standalone automation and optional controller integrations.
 
 The signed envelope expresses maximum requested authority; it does not override local policy. Its `expires_at` value bounds all derived lease authority, not only when the request may be presented. Acquisition refuses a requested TTL that would cross that time, and the service sets the lease's maximum expiry to the earlier of the signed expiry and the issued time plus the signed maximum session. Renewal and launch recheck that bound. The service computes the effective policy as the intersection of:
 
@@ -231,7 +253,19 @@ The signed envelope expresses maximum requested authority; it does not override 
 
 The service serializes that result with a versioned canonical encoding and computes the effective policy digest. A successfully resolved lease persists and returns that digest as non-secret attribution, then revalidates it at launch and renewal. `REQUESTED` and `REFUSED` responses keep the field null. A v1 request always includes `policy_digest`: `null` means the client makes no equality assertion, while a non-null digest must match the server-computed value or acquisition is refused. In either form, the client field is never authority and cannot widen effective policy.
 
-The target design permits automation-policy and signing-key edits only through a future local operator surface. No such authority-file or signing-key command exists in the current CLI, and manual creation of the internal file does not enable a listener or service. MCP, repositories, work orders, controllers, and harnesses may not create, edit, enable, or widen a profile's automation policy. Work-order and repository constraints may only narrow authority.
+The explicit service verifies the authenticated request and signed Work Order,
+records global replay state, and then delegates current profile/readiness and
+provider identity resolution to an operator-owned activation resolver. The
+resolver result is checked against the exact request, authenticated caller,
+authenticated host, and policy-digest expectation before the store can activate
+the lease. If no resolver is installed, or it returns a non-capacity refusal,
+the service durably commits a `REFUSED` response (`profile-not-ready` by
+default). Capacity remains a store-side atomic recount and cannot be supplied
+as a caller-side refusal. This boundary is intentionally useful for a future
+standalone controller or optional ASF/Runmill integration, but its default
+runtime is not a production identity provider or harness composition.
+
+The current CLI provides a local operator-only `profile automation enable|disable` surface for validated profile policy edits. Signing-key and authority-file management remain future operator surfaces; no current command creates, edits, displays, or consumes those files, and manual creation of the internal file does not enable a listener or service. MCP, repositories, work orders, controllers, and harnesses may not create, edit, enable, or widen a profile's automation policy. Work-order and repository constraints may only narrow authority.
 
 ## Stable profile identity and state isolation
 
@@ -344,9 +378,20 @@ Renewal is a fenced state transition:
 3. An attached harness must acknowledge that exact generation over its authenticated execution channel within the bounded acknowledgement window.
 4. Until acknowledgement, the renewal is not reported as usable. A missing, late, or mismatched acknowledgement revokes the lease, fences new access immediately, records the reason, and terminates the harness after the bounded grace period.
 
-Once rotation is persisted, the old generation cannot launch, reconnect, or perform another privileged provider operation. Revocation, expiration, service restart, and recovery apply the same fail-closed generation checks. The current sealed store schema v3 preserves the monotonic high-water and interval anchor needed for lossless snapshots, validates the complete per-lease audit chain, reconstructs every status on exact replay, exposes only redacted non-resumable recovery evidence, and refuses readiness while unresolved prior-generation state exists. Store-private transactional writers cover activation, renewal intent and acknowledgement, close, revoke, error, deadline enforcement, four-dimensional capacity, terminal-only prior-generation recovery, and audited pruning. They commit a changed fail-closed snapshot even when the domain operation returns an error.
+Once rotation is persisted, the old generation cannot launch, reconnect, or perform another privileged provider operation. Revocation, expiration, service restart, and recovery apply the same fail-closed generation checks. The current sealed store schema v4 preserves the monotonic high-water and interval anchor needed for lossless snapshots, validates the complete per-lease audit chain, reconstructs every status on exact replay, exposes only redacted non-resumable recovery evidence, and refuses readiness while unresolved prior-generation state exists. Store-private transactional writers cover activation, renewal intent and acknowledgement, close, revoke, error, deadline enforcement, four-dimensional capacity, terminal-only prior-generation recovery, process journaling, and audited pruning. They commit a changed fail-closed snapshot even when the domain operation returns an error.
 
-Those writers do not form an authority boundary. They are not callable by a sibling service module, and a row version or policy digest does not prove that operator profile policy, readiness evidence, authority configuration, or a controller epoch is current. A later facade must authenticate each message, bind its verified work order to the prepared authority configuration and controller epoch, acquire and retain the profile fence, then evaluate current profile policy and readiness before calling the store. Pure policy evaluation must not durably decide capacity from stale caller-supplied usage: only the activation transaction's fresh recount may produce `capacity-exceeded`. The current checkpoint still has no process lifecycle writer or reconciler, launch gate, authenticated listener, cross-generation resume, or complete CTX-LEASE-007 recovery.
+Those writers do not form an authority boundary by themselves. The only
+crate-level service entry points are the authenticated activation wrapper and
+the explicit resolver seam; a row version or policy digest does not prove that
+operator profile policy, readiness evidence, authority configuration, or a
+controller epoch is current. The resolver must authenticate and bind each
+message's verified Work Order, acquire and retain the profile fence, and
+evaluate current profile policy and readiness before returning authority.
+Pure policy evaluation must not durably decide capacity from stale
+caller-supplied usage: only the activation transaction's fresh recount may
+produce `capacity-exceeded`. The current checkpoint still has no process
+lifecycle wire protocol, lease-enforced provider harness, cross-generation
+execution resume, or complete CTX-LEASE-007 recovery.
 
 ## Fixed structured harness
 
@@ -373,6 +418,15 @@ pruner is a store transaction, not filesystem deletion by age or name. It must:
 
 Local retention is not tamper-proof archival. Deployments requiring longer evidence or protection from a privileged host operator must export non-secret events to an external protected system before the seven-day cutoff; export design is outside Phase 0.
 
+The service also exposes a generation-local `ctxlane.service-metrics/v1`
+diagnostic projection. It contains only aggregate acquisition/readiness,
+principal-mismatch, caller-authentication, and cumulative-latency counters;
+there are no profile, principal, repository, caller, lease, request, prompt,
+credential, or execution-handle labels. The projection is an explicit local
+operator export seam, resets after service restart, and is never used as an
+authority or readiness input. Hosted telemetry and external audit-export
+transport remain unimplemented release work.
+
 ## Platform contract
 
 | Platform | Phase-0 automation status | Required behavior |
@@ -388,8 +442,8 @@ This matrix does not remove or downgrade supported interactive CLI and TUI behav
 This Phase-0 document is complete when the contracts and threat boundaries are reviewable. It does not make the current binary production-ready. The immutable IDs, pure policy/digest contracts, strict canonical verifier primitive, and sealed authority/attestation checkpoint implement part of the first and third items below without wiring them into authority. Later phases must complete and prove, in dependency order:
 
 1. A supported operator surface for automation policy and trust roots, plus service integration of the existing immutable profile UIDs, canonical signed-work-order verifier, stable refusal codes, and server-computed policy digests.
-2. The existing-binary Linux service, complete durable transactional lease/audit transitions, fencing, TTL, renewal acknowledgement, revocation, process recovery, retention, and audited pruning. The current sealed schema-v3 store covers the unwired transactional lease/capacity/retention mechanics and a conservative terminal-only recovery gate, but not authenticated authority composition, process reconciliation, launch, or service readiness.
-3. An authenticated controller listener composed with the existing sealed Linux record receiver, execution channels, multiple-controller isolation, authenticated-channel STDIO MCP, the bounded tool schema, and the fixed structured fake-provider harness. The current checkpoint provides the record evidence but no listener or service consumer.
+2. The existing-binary Linux service, complete durable transactional lease/audit transitions, fencing, TTL, renewal acknowledgement, revocation, process recovery, retention, and audited pruning. The current schema-v4 store and explicit service cover acquisition projection, process journaling, recovery mechanics, bounded inspection, journaled renewal/close/revoke, readiness evaluation seams, and conservative fixed-fake execution admission; the production entrypoint has no activation resolver/provider adapter, so native provider execution, readiness qualification, and production qualification remain absent.
+3. An authenticated controller listener composed with the existing sealed Linux record receiver, execution channels, multiple-controller isolation, authenticated-channel STDIO MCP, the bounded tool schema, and the fixed structured fake-provider harness. The listener and MCP dispatcher are implemented but remain unqualified acquisition/readiness boundaries; execution channels and the credential-free fixed-fake bridge are connected only through crate-private qualification seams, not a production provider harness.
 4. Controller-neutral end-to-end integration proving that coding-agent and tool sandboxes cannot reach service channels, credentials, vendor homes, or unsupported execution surfaces, plus optional Runmill compatibility coverage.
 5. Native Claude and Codex provider identity qualification on protected Linux, including principal/workspace verification and per-lease state isolation.
 6. Crash-boundary failure injection, clock rollback, replay, signature tamper, caller spoof, executable replacement, cgroup mismatch, stale-generation, renewal-acknowledgement, concurrency, credential-search, pruning, and recovery tests.

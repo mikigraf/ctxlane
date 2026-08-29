@@ -1,0 +1,8 @@
+{
+  "schema": "ctxlane.execution-request/v1",
+  "operation": "provider-harness",
+  "request_id": "exec-lease_01ARZ3NDEKTSV4RRFFQ69G5FB0",
+  "lease_id": "lease_01ARZ3NDEKTSV4RRFFQ69G5FB0",
+  "service_generation": 1,
+  "approved_harness_args": ["--session", "fixed"]
+}

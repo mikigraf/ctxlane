@@ -43,6 +43,130 @@ pub(crate) struct AuthenticatedRequestControl<'a> {
     host_identity: &'a HostIdentity,
 }
 
+/// Store-owned result of the first authenticated lifecycle probe.
+///
+/// The context owns the immutable lease binding and optimistic row version so
+/// a later store operation cannot accidentally retain caller-provided values.
+/// It intentionally has no `Clone`, wire, or control conversion surface.
+pub(crate) struct AuthenticatedLifecycleContext {
+    lease_id: LeaseId,
+    row_version: u64,
+    stored_caller_subject: CallerSubject,
+    stored_host_identity: HostIdentity,
+}
+
+impl AuthenticatedLifecycleContext {
+    pub(super) const fn from_stored(
+        lease_id: LeaseId,
+        row_version: u64,
+        stored_caller_subject: CallerSubject,
+        stored_host_identity: HostIdentity,
+    ) -> Self {
+        Self {
+            lease_id,
+            row_version,
+            stored_caller_subject,
+            stored_host_identity,
+        }
+    }
+
+    pub(super) const fn lease_id(&self) -> &LeaseId {
+        &self.lease_id
+    }
+
+    pub(super) const fn row_version(&self) -> u64 {
+        self.row_version
+    }
+
+    pub(super) const fn caller_subject(&self) -> &CallerSubject {
+        &self.stored_caller_subject
+    }
+
+    pub(super) const fn host_identity(&self) -> &HostIdentity {
+        &self.stored_host_identity
+    }
+}
+
+/// Capability-free read projection for authenticated lease inspection.
+///
+/// It intentionally omits the private execution handle, fencing generation,
+/// and optimistic row version. The store constructs it only after checking
+/// the authenticated caller and host against both lease and request rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LeaseInspection {
+    pub(crate) lease_id: LeaseId,
+    pub(crate) status: LeaseStatus,
+    pub(crate) tenant_id: crate::automation::contracts::TenantId,
+    pub(crate) work_order_id: crate::automation::contracts::WorkOrderId,
+    pub(crate) work_order_digest: crate::automation::contracts::Sha256Digest,
+    pub(crate) run_id: crate::automation::contracts::RunId,
+    pub(crate) attempt_id: crate::automation::contracts::AttemptId,
+    pub(crate) role: crate::automation::contracts::AgentRole,
+    pub(crate) provider: crate::automation::contracts::Provider,
+    pub(crate) profile_uid: ProfileUid,
+    pub(crate) profile_ref: crate::automation::contracts::ProfileRef,
+    pub(crate) repository: crate::automation::contracts::RepositoryId,
+    pub(crate) workspace_id: crate::automation::contracts::WorkspaceId,
+    pub(crate) environment: crate::automation::contracts::EnvironmentName,
+    pub(crate) caller_subject: CallerSubject,
+    pub(crate) host_identity: HostIdentity,
+    pub(crate) worker_identity: Option<crate::automation::contracts::WorkerIdentity>,
+    pub(crate) principal_ref: Option<crate::automation::contracts::PrincipalRef>,
+    pub(crate) workspace_ref: Option<crate::automation::contracts::WorkspaceRef>,
+    pub(crate) auth_mode: Option<crate::automation::contracts::AutomationAuthMode>,
+    pub(crate) issued_at: crate::automation::contracts::UtcTimestamp,
+    pub(crate) expires_at: Option<crate::automation::contracts::UtcTimestamp>,
+    pub(crate) maximum_expires_at: Option<crate::automation::contracts::UtcTimestamp>,
+    pub(crate) isolation: Option<crate::automation::contracts::IsolationClassification>,
+    pub(crate) effective_policy_digest: Option<crate::automation::contracts::Sha256Digest>,
+    pub(crate) refusal_code: Option<RefusalCode>,
+    pub(crate) reason_code: Option<crate::automation::contracts::LeaseReasonCode>,
+    // These values are retained only for the crate-private execution gate.
+    // They are not part of any wire projection and never leave the store
+    // through a lease view.
+    pub(crate) row_version: u64,
+    pub(crate) fencing_generation: Option<crate::automation::contracts::FencingGeneration>,
+}
+
+impl LeaseInspection {
+    pub(crate) fn from_response(response: &IdentityLeaseResponse) -> Result<Self, StoreError> {
+        response
+            .validate()
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        Ok(Self {
+            lease_id: response.lease_id.clone(),
+            status: response.status,
+            tenant_id: response.tenant_id.clone(),
+            work_order_id: response.work_order_id.clone(),
+            work_order_digest: response.work_order_digest,
+            run_id: response.run_id.clone(),
+            attempt_id: response.attempt_id.clone(),
+            role: response.role,
+            provider: response.provider,
+            profile_uid: response.profile_uid.clone(),
+            profile_ref: response.profile_ref.clone(),
+            repository: response.repository.clone(),
+            workspace_id: response.workspace_id.clone(),
+            environment: response.environment.clone(),
+            caller_subject: response.caller_subject.clone(),
+            host_identity: response.host_identity.clone(),
+            worker_identity: response.worker_identity.clone(),
+            principal_ref: response.principal_ref.clone(),
+            workspace_ref: response.workspace_ref.clone(),
+            auth_mode: response.auth_mode,
+            issued_at: response.issued_at.clone(),
+            expires_at: response.expires_at.clone(),
+            maximum_expires_at: response.maximum_expires_at.clone(),
+            isolation: response.isolation,
+            effective_policy_digest: response.effective_policy_digest,
+            refusal_code: response.refusal_code,
+            reason_code: response.reason_code,
+            row_version: 0,
+            fencing_generation: response.fencing_generation,
+        })
+    }
+}
+
 impl<'a> AuthenticatedRequestControl<'a> {
     #[must_use]
     pub(crate) const fn new(
@@ -123,6 +247,24 @@ impl<T> CommittedMutation<T> {
             .flatten()
     }
 
+    /// Return the committed public response even when the domain transition
+    /// ended in a durable refusal.  Refused leases are valid wire responses;
+    /// callers must still inspect `domain_result` when they need to know
+    /// whether authority was granted.
+    #[must_use]
+    pub(crate) fn committed_response(&self) -> Option<&IdentityLeaseResponse> {
+        self.response.as_ref()
+    }
+
+    /// Return the row version that was committed even when the domain
+    /// transition returned a fail-closed error.  A subsequent terminal
+    /// refusal must fence from this version, not from the caller's stale
+    /// optimistic version.
+    #[must_use]
+    pub(crate) const fn committed_row_version(&self) -> Option<u64> {
+        self.row_version
+    }
+
     #[must_use]
     pub(crate) fn successful_row_version(&self) -> Option<u64> {
         self.domain_result
@@ -146,6 +288,19 @@ impl<T> CommittedMutation<T> {
 
     pub(super) fn mark_cleanup_deferred(&mut self) {
         self.cleanup_deferred = true;
+    }
+
+    pub(super) fn map_domain_result<U, F>(self, f: F) -> CommittedMutation<U>
+    where
+        F: FnOnce(T) -> U,
+    {
+        CommittedMutation {
+            operation: self.operation,
+            response: self.response,
+            row_version: self.row_version,
+            domain_result: self.domain_result.map(f),
+            cleanup_deferred: self.cleanup_deferred,
+        }
     }
 
     /// Build the operation-specific wire error without exposing the committed

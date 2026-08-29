@@ -172,6 +172,39 @@ fn ordinary_cli_lifecycle_ignores_invalid_automation_sentinels() {
     }
 }
 
+#[test]
+fn explicit_automation_status_is_read_only_and_not_production_qualified() {
+    let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
+    let root = temporary.path().join("ctxlane");
+    run_ok(ctxlane(&root).arg("init"));
+    let database = install_invalid_store_sentinel(&root);
+    let authority = install_invalid_authority_sentinel(&root);
+
+    let output = run_ok(ctxlane(&root).args(["automation", "status", "--json"]));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("automation status JSON: {error}"));
+    assert_eq!(report["standalone"], true);
+    assert_eq!(report["production_qualified"], false);
+    assert_eq!(report["authority_config_present"], true);
+    assert_eq!(report["lease_store_present"], true);
+    assert_eq!(
+        fs::read(&database).unwrap_or_else(|error| panic!("read store: {error}")),
+        STORE_SENTINEL
+    );
+    assert_eq!(
+        fs::read(&authority).unwrap_or_else(|error| panic!("read authority: {error}")),
+        AUTHORITY_SENTINEL
+    );
+    for suffix in [
+        "service.lock",
+        "lease-store.sqlite3-journal",
+        "lease-store.sqlite3-wal",
+        "lease-store.sqlite3-shm",
+    ] {
+        assert!(!database.with_file_name(suffix).exists());
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn crash_fence_blocks_profile_resource_use_without_opening_the_lease_store() {
@@ -278,4 +311,56 @@ fn crash_fence_blocks_profile_resource_use_without_opening_the_lease_store() {
     ] {
         assert!(!database.with_file_name(suffix).exists());
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn mcp_serve_rejects_uncreatable_root_without_creating_it() {
+    let uncreatable = Path::new("/dev/null/impossible");
+
+    let output = ctxlane(uncreatable)
+        .args(["mcp", "serve", "--stdio"])
+        .output()
+        .unwrap_or_else(|error| panic!("run mcp serve: {error}"));
+
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "mcp serve should fail for uncreatable root"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "invalid input should produce exit code 2"
+    );
+
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        output.status.code(),
+        Some(15),
+        "unsupported MCP must fail closed before path discovery"
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    #[cfg(target_os = "linux")]
+    assert!(
+        stderr.contains("failed to read") || stderr.contains("invalid"),
+        "stderr must contain a redacted path/configuration error, got: {stderr}"
+    );
+
+    #[cfg(target_os = "macos")]
+    assert!(
+        stderr.contains("unsupported"),
+        "stderr must state the platform refusal, got: {stderr}"
+    );
+
+    assert!(
+        !uncreatable.exists(),
+        "uncreatable root path must not be created"
+    );
+    assert!(
+        !Path::new("/dev/null/impossible").exists(),
+        "invalid root was somehow created"
+    );
 }

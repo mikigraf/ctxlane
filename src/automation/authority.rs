@@ -263,6 +263,14 @@ impl PreparedController {
             allow_isolation_exception: self.allow_isolation_exception,
         })
     }
+
+    /// Test whether a profile UID and provider are allowed by this controller.
+    ///
+    /// Returns true only when both the profile UID and provider are in their
+    /// respective allowed sets. Does not expose internal sets.
+    pub(crate) fn allows_profile(&self, profile_uid: &ProfileUid, provider: Provider) -> bool {
+        self.profile_uids.contains(profile_uid) && self.providers.contains(&provider)
+    }
 }
 
 struct PreparedSigningKey {

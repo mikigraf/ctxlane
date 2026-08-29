@@ -1,0 +1,20 @@
+{
+  "schema": "ctxlane.service-metrics/v1",
+  "acquisition_attempts": 0,
+  "acquisition_successes": 0,
+  "acquisition_refusals": 0,
+  "acquisition_failures": 0,
+  "acquisition_rate_limited": 0,
+  "acquisition_latency_micros_total": 0,
+  "acquisition_latency_samples": 0,
+  "readiness_probes": 0,
+  "readiness_ready": 0,
+  "readiness_not_ready": 0,
+  "readiness_failures": 0,
+  "readiness_rate_limited": 0,
+  "readiness_latency_micros_total": 0,
+  "readiness_latency_samples": 0,
+  "principal_mismatches": 0,
+  "authentication_failures": 0,
+  "authentication_rate_limited": 0
+}

@@ -43,6 +43,10 @@ pub(super) fn enumerate(
                         SELECT 1 FROM lease_processes p
                         WHERE p.lease_id = l.lease_id AND p.state <> 'EXITED'
                     )
+                    OR EXISTS(
+                        SELECT 1 FROM lease_sessions s
+                        WHERE s.lease_id = l.lease_id AND s.state <> 'CLOSED'
+                    )
                )
              ORDER BY l.lease_id
              LIMIT ?2",
@@ -159,20 +163,43 @@ fn process_evidence(
     lease_generation: ServiceClockGeneration,
     process_audit: &ProcessAuditProjection,
 ) -> Result<Vec<ProcessEvidence>, StoreError> {
+    let schema_version: i64 = transaction
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    if schema_version <= 0 || schema_version > 4 {
+        return Err(StoreError::IntegrityCheckFailed);
+    }
+
+    let sql = if schema_version >= 4 {
+        "SELECT process_id, state, service_generation, process_id_number,
+                process_identity, execution_handle, worker_identity,
+                observed_fencing_generation,
+                launch_intent_at_utc, launch_intent_at_seconds, launch_intent_at_nanos,
+                started_at_utc, started_at_seconds, started_at_nanos,
+                stop_requested_at_utc, stop_requested_at_seconds,
+                stop_requested_at_nanos,
+                ended_at_utc, ended_at_seconds, ended_at_nanos, exit_code,
+                record_format_version
+         FROM lease_processes
+         WHERE lease_id = ?1 AND state <> 'EXITED'
+         ORDER BY process_id"
+    } else {
+        "SELECT process_id, state, service_generation, process_id_number,
+                process_identity, execution_handle, worker_identity,
+                observed_fencing_generation,
+                launch_intent_at_utc, launch_intent_at_seconds, launch_intent_at_nanos,
+                started_at_utc, started_at_seconds, started_at_nanos,
+                stop_requested_at_utc, stop_requested_at_seconds,
+                stop_requested_at_nanos,
+                ended_at_utc, ended_at_seconds, ended_at_nanos, exit_code,
+                1 AS record_format_version
+         FROM lease_processes
+         WHERE lease_id = ?1 AND state <> 'EXITED'
+         ORDER BY process_id"
+    };
+
     let mut statement = transaction
-        .prepare(
-            "SELECT process_id, state, service_generation, process_id_number,
-                    process_identity, execution_handle, worker_identity,
-                    observed_fencing_generation,
-                    launch_intent_at_utc, launch_intent_at_seconds, launch_intent_at_nanos,
-                    started_at_utc, started_at_seconds, started_at_nanos,
-                    stop_requested_at_utc, stop_requested_at_seconds,
-                    stop_requested_at_nanos,
-                    ended_at_utc, ended_at_seconds, ended_at_nanos, exit_code
-             FROM lease_processes
-             WHERE lease_id = ?1 AND state <> 'EXITED'
-             ORDER BY process_id",
-        )
+        .prepare(sql)
         .map_err(|_| StoreError::IntegrityCheckFailed)?;
     let evidence = statement
         .query_map([lease_id.as_str()], RawProcess::from_row)
@@ -226,6 +253,7 @@ fn process_evidence_matches_audit(
                     process.state,
                     ProcessState::LaunchIntent
                         | ProcessState::Starting
+                        | ProcessState::Stopping
                         | ProcessState::Quarantined
                         | ProcessState::RecoveryRequired
                 )
@@ -253,6 +281,22 @@ fn process_evidence_matches_audit(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ProcessRecordFormat {
+    Format1,
+    Format2,
+}
+
+impl ProcessRecordFormat {
+    fn from_i64(value: i64) -> Result<Self, StoreError> {
+        match value {
+            1 => Ok(ProcessRecordFormat::Format1),
+            2 => Ok(ProcessRecordFormat::Format2),
+            _ => Err(StoreError::IntegrityCheckFailed),
+        }
+    }
+}
+
 struct RawProcess {
     process_record_id: String,
     state: String,
@@ -267,6 +311,7 @@ struct RawProcess {
     stop_requested_at: OptionalRawTimestamp,
     ended_at: OptionalRawTimestamp,
     exit_code: Option<i64>,
+    record_format_version: i64,
 }
 
 impl RawProcess {
@@ -285,6 +330,7 @@ impl RawProcess {
             stop_requested_at: optional_timestamp(row, 14)?,
             ended_at: optional_timestamp(row, 17)?,
             exit_code: row.get(20)?,
+            record_format_version: row.get(21)?,
         })
     }
 
@@ -301,6 +347,8 @@ impl RawProcess {
         if origin_generation != lease_generation {
             return Err(StoreError::IntegrityCheckFailed);
         }
+        let record_format = ProcessRecordFormat::from_i64(self.record_format_version)?;
+
         let process_id_number = self
             .process_id_number
             .map(|value| {
@@ -310,6 +358,16 @@ impl RawProcess {
                     .ok_or(StoreError::IntegrityCheckFailed)
             })
             .transpose()?;
+
+        // Schema constraint: format 2 requires process_identity to be NULL.
+        // Format 2 does not require process_identity for resume authority; strong boot/start
+        // evidence (boot_identity, start_ticks, executable_digest, cgroup_digest) is validated
+        // by process_v4 loader after this legacy-compatible projection.
+        if matches!(record_format, ProcessRecordFormat::Format2) && self.process_identity.is_some()
+        {
+            return Err(StoreError::IntegrityCheckFailed);
+        }
+
         if self.process_identity.as_ref().is_some_and(|value| {
             value.contains('\0') || !(1..=256).contains(&value.chars().count())
         }) {
@@ -343,6 +401,7 @@ impl RawProcess {
         }
         validate_process_state(
             state,
+            record_format,
             &ProcessShape {
                 process_id: process_id_number,
                 process_identity: self.process_identity.as_deref(),
@@ -350,12 +409,19 @@ impl RawProcess {
                 stop_requested_at: stop_requested_at.as_ref(),
             },
         )?;
+
+        // Format 2 recovery output does not expose process_identity, ensuring redacted output.
+        let process_identity = match record_format {
+            ProcessRecordFormat::Format1 => self.process_identity,
+            ProcessRecordFormat::Format2 => None,
+        };
+
         Ok(ProcessEvidence {
             process_record_id: self.process_record_id,
             state,
             origin_generation,
             process_id_number,
-            process_identity: self.process_identity,
+            process_identity,
             execution_handle,
             worker_identity,
             observed_fencing_generation,
@@ -395,28 +461,72 @@ struct ProcessShape<'a> {
     stop_requested_at: Option<&'a crate::automation::contracts::UtcTimestamp>,
 }
 
-fn validate_process_state(state: ProcessState, shape: &ProcessShape<'_>) -> Result<(), StoreError> {
+fn validate_process_state(
+    state: ProcessState,
+    format: ProcessRecordFormat,
+    shape: &ProcessShape<'_>,
+) -> Result<(), StoreError> {
     let has_process_id = shape.process_id.is_some();
     let has_process_identity = shape.process_identity.is_some();
     let has_started_at = shape.started_at.is_some();
     let has_stop_requested_at = shape.stop_requested_at.is_some();
-    let valid = match state {
-        ProcessState::LaunchIntent => {
-            !has_process_id && !has_process_identity && !has_started_at && !has_stop_requested_at
+
+    let valid = match format {
+        ProcessRecordFormat::Format1 => {
+            // Format 1 validation: existing rules unchanged for full backward compatibility.
+            match state {
+                ProcessState::LaunchIntent => {
+                    !has_process_id
+                        && !has_process_identity
+                        && !has_started_at
+                        && !has_stop_requested_at
+                }
+                ProcessState::Starting => {
+                    has_process_id == has_process_identity
+                        && !has_started_at
+                        && !has_stop_requested_at
+                }
+                ProcessState::Running => {
+                    has_process_id
+                        && has_process_identity
+                        && has_started_at
+                        && !has_stop_requested_at
+                }
+                ProcessState::Stopping => {
+                    has_process_id
+                        && has_process_identity
+                        && has_started_at
+                        && has_stop_requested_at
+                }
+                // These states intentionally retain partial observations for a future
+                // terminal-only reconciler.
+                ProcessState::Quarantined | ProcessState::RecoveryRequired => true,
+            }
         }
-        ProcessState::Starting => {
-            has_process_id == has_process_identity && !has_started_at && !has_stop_requested_at
+        ProcessRecordFormat::Format2 => {
+            // Format 2 validation: process_identity always NULL, stricter state shape rules.
+            // Strong process birth evidence (boot_identity, start_ticks, executable_digest,
+            // cgroup_digest) is intentionally not selected/exposed here; process_v4 loader
+            // validates those fields after this legacy-compatible recovery projection completes.
+            debug_assert!(
+                !has_process_identity,
+                "format 2 should have NULL process_identity"
+            );
+            match state {
+                ProcessState::LaunchIntent => {
+                    !has_process_id && !has_started_at && !has_stop_requested_at
+                }
+                ProcessState::Starting => {
+                    has_process_id && !has_started_at && !has_stop_requested_at
+                }
+                ProcessState::Running => has_process_id && has_started_at && !has_stop_requested_at,
+                ProcessState::Stopping => has_process_id && has_stop_requested_at,
+                // Quarantined/RecoveryRequired may retain partial observations
+                ProcessState::Quarantined | ProcessState::RecoveryRequired => true,
+            }
         }
-        ProcessState::Running => {
-            has_process_id && has_process_identity && has_started_at && !has_stop_requested_at
-        }
-        ProcessState::Stopping => {
-            has_process_id && has_process_identity && has_started_at && has_stop_requested_at
-        }
-        // These states intentionally retain partial observations for a future
-        // terminal-only reconciler.
-        ProcessState::Quarantined | ProcessState::RecoveryRequired => true,
     };
+
     if valid {
         Ok(())
     } else {

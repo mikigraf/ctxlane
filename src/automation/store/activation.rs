@@ -1,8 +1,11 @@
-use rusqlite::TransactionBehavior;
+use rusqlite::{Transaction, TransactionBehavior};
 
 use crate::{
     automation::{
-        contracts::{AutomationOperation, IdentityLeaseResponse, LeaseStatus, RefusalCode},
+        contracts::{
+            AgentRole, AutomationOperation, IdentityLeaseResponse, LeaseStatus, PrincipalRef,
+            ProfileUid, RefusalCode,
+        },
         lease::{LeaseDomainError, LeaseResolution},
         policy::EffectivePolicy,
     },
@@ -103,7 +106,21 @@ impl ReadyStore {
             let mut loaded = load::lease_by_id(&transaction, control.lease_id().as_str())?
                 .ok_or(StoreError::LeaseNotFound)?;
             require_requested_control(&loaded, control, generation)?;
-            let domain_result = match loaded.lease.prepare_activation(policy, &resolution, now) {
+            let domain_result = if matches!(
+                loaded.snapshot.role(),
+                AgentRole::LocalReviewer | AgentRole::PrReviewer
+            ) {
+                reviewer_separation_check(
+                    &transaction,
+                    control.lease_id(),
+                    loaded.snapshot.profile_uid(),
+                    &resolution.principal_ref,
+                )
+                .and_then(|()| loaded.lease.prepare_activation(policy, &resolution, now))
+            } else {
+                loaded.lease.prepare_activation(policy, &resolution, now)
+            };
+            let domain_result = match domain_result {
                 Err(error) => Err(error),
                 Ok(prepared) => {
                     let available = capacity::available(
@@ -366,6 +383,56 @@ impl ReadyStore {
     }
 }
 
+/// Verify reviewer identity separation against the durable implementer rows
+/// while the activation transaction is already holding its writer lock. The
+/// query is read-only and deliberately bounded to two candidates: zero or
+/// multiple attributable implementers, or any matching immutable identity,
+/// all fail closed through the existing policy-binding refusal path.
+fn reviewer_separation_check(
+    transaction: &Transaction<'_>,
+    reviewer_lease_id: &crate::automation::contracts::LeaseId,
+    reviewer_profile_uid: &ProfileUid,
+    reviewer_principal_ref: &PrincipalRef,
+) -> Result<(), LeaseDomainError> {
+    let mut statement = transaction
+        .prepare(
+            "SELECT implementer.profile_uid, implementer.principal_ref
+             FROM leases AS reviewer
+             JOIN leases AS implementer
+               ON implementer.tenant_id = reviewer.tenant_id
+              AND implementer.work_order_id = reviewer.work_order_id
+              AND implementer.work_order_digest = reviewer.work_order_digest
+              AND implementer.run_id = reviewer.run_id
+              AND implementer.attempt_id = reviewer.attempt_id
+             WHERE reviewer.lease_id = ?1
+               AND reviewer.role IN ('local-reviewer', 'pr-reviewer')
+               AND implementer.role = 'implementer'
+               AND implementer.status NOT IN ('REQUESTED', 'REFUSED')
+               AND implementer.principal_ref IS NOT NULL
+               AND length(implementer.principal_ref) > 0
+             ORDER BY implementer.lease_id
+             LIMIT 2",
+        )
+        .map_err(|_| LeaseDomainError::PolicyBindingMismatch)?;
+    let candidates = statement
+        .query_map([reviewer_lease_id.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|_| LeaseDomainError::PolicyBindingMismatch)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| LeaseDomainError::PolicyBindingMismatch)?;
+
+    let [candidate] = candidates.as_slice() else {
+        return Err(LeaseDomainError::PolicyBindingMismatch);
+    };
+    if candidate.0 == reviewer_profile_uid.as_str()
+        || candidate.1 == reviewer_principal_ref.as_str()
+    {
+        return Err(LeaseDomainError::PolicyBindingMismatch);
+    }
+    Ok(())
+}
+
 // Short-lived preflight values avoid heap allocation on every activation attempt.
 #[allow(clippy::large_enum_variant)]
 enum ActivationPreflight {
@@ -374,7 +441,7 @@ enum ActivationPreflight {
 }
 
 struct ActivationIdentity {
-    profile_uid: crate::model::ProfileUid,
+    profile_uid: ProfileUid,
     profile_ref: ProfileId,
     provider: crate::model::Provider,
 }

@@ -39,7 +39,12 @@ impl Fixture {
     }
 
     fn open(&self) -> Result<RecoveringStore, StoreError> {
-        RecoveringStore::open(&self.paths, &self.installation, &stamp())
+        RecoveringStore::open(
+            &self.paths,
+            &self.installation,
+            &stamp(),
+            super::ServiceStartEvidence::test_fixture(),
+        )
     }
 
     fn initialize(&self) {
@@ -353,7 +358,12 @@ fn installation_mismatch_does_not_change_database_or_leave_sidecars() {
     let before = fs::read(&database).unwrap_or_else(|error| panic!("read before: {error}"));
     let other = InstallationUid::generate().unwrap_or_else(|error| panic!("other uid: {error}"));
     assert!(matches!(
-        RecoveringStore::open(&fixture.paths, &other, &stamp()),
+        RecoveringStore::open(
+            &fixture.paths,
+            &other,
+            &stamp(),
+            super::ServiceStartEvidence::test_fixture()
+        ),
         Err(StoreError::InstallationMismatch)
     ));
     assert_eq!(

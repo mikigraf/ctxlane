@@ -14,6 +14,10 @@ mod automation;
 mod profile_uid;
 mod validation;
 mod wif;
+// The runtime validator is a sealed provider-adapter seam until a qualified
+// service supplies a real provider/harness attestation.
+#[allow(dead_code)]
+pub(crate) mod wif_runtime;
 
 pub use automation::{
     AutomationConcurrencyMode, AutomationPolicy, AutomationProfileView, AutomationRole,
@@ -21,7 +25,7 @@ pub use automation::{
 };
 pub use profile_uid::{InstallationUid, ProfileUid};
 pub(crate) use wif::validate_wif_token_location;
-pub use wif::{ClaudeWifConfig, CodexWifConfig, WorkloadIdentityContext};
+pub use wif::{ClaudeWifConfig, CodexWifConfig, CodexWifTrustConfig, WorkloadIdentityContext};
 
 /// Current persisted configuration schema.
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;

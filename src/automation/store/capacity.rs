@@ -259,6 +259,10 @@ pub(super) fn release_if_resolved(
                         SELECT 1 FROM lease_processes
                         WHERE lease_id = leases.lease_id AND state <> 'EXITED'
                     )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM lease_sessions
+                        WHERE lease_id = leases.lease_id AND state <> 'CLOSED'
+                    )
              FROM leases WHERE lease_id = ?1",
             [lease_id.as_str()],
             |row| row.get(0),
@@ -313,6 +317,10 @@ pub(super) fn release_recovery_if_resolved(
                     AND NOT EXISTS (
                         SELECT 1 FROM lease_processes
                         WHERE lease_id = leases.lease_id AND state <> 'EXITED'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM lease_sessions
+                        WHERE lease_id = leases.lease_id AND state <> 'CLOSED'
                     )
              FROM leases WHERE lease_id = ?1",
             [lease_id.as_str()],
@@ -491,6 +499,10 @@ pub(super) fn profile_has_blocking_state(
                 OR EXISTS(
                     SELECT 1 FROM lease_processes p JOIN leases l USING (lease_id)
                     WHERE l.profile_uid = ?1 AND p.state <> 'EXITED'
+                )
+                OR EXISTS(
+                    SELECT 1 FROM lease_sessions s JOIN leases l USING (lease_id)
+                    WHERE l.profile_uid = ?1 AND s.state <> 'CLOSED'
                 )",
             [profile_uid.as_str()],
             |row| row.get(0),

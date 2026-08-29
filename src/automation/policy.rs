@@ -431,6 +431,46 @@ impl EffectivePolicy {
         }
     }
 
+    /// Verify that a resolver returned authority for this exact authenticated
+    /// request.  A resolver is an operator-owned integration boundary, but it
+    /// still must not be able to substitute a different work order, profile,
+    /// repository, caller, or host after request admission.
+    #[must_use]
+    pub(crate) fn matches_request_binding(
+        &self,
+        request: &IdentityLeaseRequest,
+        caller_subject: &CallerSubject,
+        host_identity: &HostIdentity,
+    ) -> bool {
+        let Ok(source_request_digest) = request.authority_digest() else {
+            return false;
+        };
+
+        self.source_request_digest == source_request_digest
+            && self.client_request_id == request.client_request_id
+            && self.tenant_id == request.tenant_id
+            && self.work_order_id == request.work_order_id
+            && self.work_order_digest == request.work_order_digest
+            && self.run_id == request.run_id
+            && self.attempt_id == request.attempt_id
+            && self.role == request.role
+            && self.provider == request.provider
+            && self.profile_uid == request.profile_uid
+            && self.profile_ref == request.profile_ref
+            && self.repository == request.repository
+            && self.workspace_id == request.workspace_id
+            && self.environment == request.environment
+            && self.caller_subject == *caller_subject
+            && self.host_identity == *host_identity
+            && self.requested_ttl_seconds == request.requested_ttl_seconds.get()
+            && self.signed_expires_at == request.work_order_authorization.expires_at
+            && request
+                .policy_digest
+                .is_none_or(|expected| expected == self.digest())
+            && self.capacity_claim.caller_subject() == caller_subject
+            && self.capacity_claim.host_identity() == host_identity
+    }
+
     /// Derive a renewal policy from already evaluated authority. The renewal
     /// interval may use, but never exceed, the effective TTL/session ceilings.
     /// Callers must start from a fresh evaluation; this method does not establish

@@ -72,8 +72,13 @@ impl Fixture {
     }
 
     fn recovering(&self, at: &str) -> RecoveringStore {
-        RecoveringStore::open(&self.paths, &self.installation, &stamp(at))
-            .unwrap_or_else(|error| panic!("open: {error:?}"))
+        RecoveringStore::open(
+            &self.paths,
+            &self.installation,
+            &stamp(at),
+            super::ServiceStartEvidence::test_fixture(),
+        )
+        .unwrap_or_else(|error| panic!("open: {error:?}"))
     }
 
     fn ready(&self) -> ReadyStore {
@@ -162,7 +167,7 @@ fn schema_settings_integrity_and_extension_boundary_are_enforced() {
         scalar::<i64>(connection, "PRAGMA application_id"),
         0x4354_584c
     );
-    assert_eq!(scalar::<i64>(connection, "PRAGMA user_version"), 3);
+    assert_eq!(scalar::<i64>(connection, "PRAGMA user_version"), 4);
     assert_eq!(scalar::<i64>(connection, "PRAGMA foreign_keys"), 1);
     assert_eq!(scalar::<String>(connection, "PRAGMA journal_mode"), "wal");
     assert_eq!(scalar::<i64>(connection, "PRAGMA synchronous"), 2);
@@ -261,6 +266,29 @@ fn schema_settings_integrity_and_extension_boundary_are_enforced() {
 }
 
 #[test]
+fn ready_store_health_projection_reflects_store_probe_and_cleanup_latch() {
+    let fixture = Fixture::new();
+    let mut ready = fixture.ready();
+
+    assert_eq!(
+        ready.health_projection(),
+        super::ReadyStoreHealth {
+            store_available: true,
+            recovery_complete: true,
+        }
+    );
+
+    ready.test_latch_durability_uncertain();
+    assert_eq!(
+        ready.health_projection(),
+        super::ReadyStoreHealth {
+            store_available: true,
+            recovery_complete: false,
+        }
+    );
+}
+
+#[test]
 fn lifetime_lock_survives_typestate_and_empty_generation_reopens() {
     let fixture = Fixture::new();
     let recovering = fixture.recovering("2026-08-22T10:00:00Z");
@@ -269,7 +297,8 @@ fn lifetime_lock_survives_typestate_and_empty_generation_reopens() {
         RecoveringStore::open(
             &fixture.paths,
             &fixture.installation,
-            &stamp("2026-08-22T10:00:01Z")
+            &stamp("2026-08-22T10:00:01Z"),
+            super::ServiceStartEvidence::test_fixture()
         ),
         Err(StoreError::ServiceBusy)
     ));
@@ -284,11 +313,75 @@ fn lifetime_lock_survives_typestate_and_empty_generation_reopens() {
         RecoveringStore::open(
             &fixture.paths,
             &fixture.installation,
-            &stamp("2026-08-22T10:00:04Z")
+            &stamp("2026-08-22T10:00:04Z"),
+            super::ServiceStartEvidence::test_fixture()
         ),
         Err(StoreError::ServiceBusy)
     ));
     drop(ready);
+}
+
+#[test]
+fn open_persists_the_exact_non_null_canonical_boot_value() {
+    let fixture = Fixture::new();
+    let recovering = fixture.recovering("2026-08-22T10:00:00Z");
+    let connection = Connection::open(fixture.paths.automation_lease_store())
+        .unwrap_or_else(|error| panic!("inspect boot identity: {error}"));
+    assert_eq!(
+        scalar::<String>(&connection, "SELECT boot_identity FROM service_generations"),
+        "boot:01234567-89ab-4def-8123-456789abcdef"
+    );
+    drop(recovering);
+}
+
+#[test]
+fn null_boot_identity_before_ready_requires_recovery_and_keeps_incomplete_outcome() {
+    let fixture = Fixture::new();
+    let recovering = fixture.recovering("2026-08-22T10:00:00Z");
+    let generation = i64::try_from(recovering.service_clock_generation().get())
+        .unwrap_or_else(|error| panic!("generation: {error}"));
+    {
+        let connection = Connection::open(fixture.paths.automation_lease_store())
+            .unwrap_or_else(|error| panic!("open for corruption: {error}"));
+        tamper_boot_identity(&connection, generation, None);
+    }
+    assert!(matches!(
+        recovering.into_ready(&stamp("2026-08-22T10:00:01Z")),
+        Err(StoreError::RecoveryRequired)
+    ));
+    let connection = Connection::open(fixture.paths.automation_lease_store())
+        .unwrap_or_else(|error| panic!("inspect outcome: {error}"));
+    assert_eq!(
+        scalar::<String>(&connection, "SELECT start_outcome FROM service_generations"),
+        "RECOVERY_INCOMPLETE"
+    );
+}
+
+#[test]
+fn mismatched_boot_identity_before_ready_requires_recovery_and_keeps_incomplete_outcome() {
+    let fixture = Fixture::new();
+    let recovering = fixture.recovering("2026-08-22T10:00:00Z");
+    let generation = i64::try_from(recovering.service_clock_generation().get())
+        .unwrap_or_else(|error| panic!("generation: {error}"));
+    {
+        let connection = Connection::open(fixture.paths.automation_lease_store())
+            .unwrap_or_else(|error| panic!("open for corruption: {error}"));
+        tamper_boot_identity(
+            &connection,
+            generation,
+            Some("boot:abcdef01-89ab-4def-8123-456789abcdef"),
+        );
+    }
+    assert!(matches!(
+        recovering.into_ready(&stamp("2026-08-22T10:00:01Z")),
+        Err(StoreError::RecoveryRequired)
+    ));
+    let connection = Connection::open(fixture.paths.automation_lease_store())
+        .unwrap_or_else(|error| panic!("inspect outcome: {error}"));
+    assert_eq!(
+        scalar::<String>(&connection, "SELECT start_outcome FROM service_generations"),
+        "RECOVERY_INCOMPLETE"
+    );
 }
 
 #[test]
@@ -310,6 +403,16 @@ fn exact_replay_preserves_original_issuance_and_conflicts_disclose_nothing() {
     );
     assert_eq!(original.issuance().monotonic().as_nanoseconds(), 42);
 
+    let replay_before_semantics = ready
+        .replay_acquire_before_authorization(&request, &caller_subject, &host_identity)
+        .unwrap_or_else(|error| panic!("pre-semantic replay: {error:?}"))
+        .unwrap_or_else(|| panic!("existing replay was not found before semantic checks"));
+    assert_eq!(
+        replay_before_semantics.lease_id,
+        original.response().lease_id
+    );
+    assert_eq!(replay_before_semantics.status, original.response().status);
+
     let later_clock = clock(&ready, "2026-08-22T11:00:00Z", 9_999);
     let replay = ready
         .begin_acquire(&request, &caller_subject, &host_identity, &later_clock)
@@ -326,6 +429,30 @@ fn exact_replay_preserves_original_issuance_and_conflicts_disclose_nothing() {
     changed.policy_digest = Some(parsed::<Sha256Digest>(
         "sha256:bb42590da6d8c5c0c0103b67572979c60d3c44a5a5a2cfa74f469e8cd7cf3d12",
     ));
+    for result in [
+        ready.replay_acquire_before_authorization(&changed, &caller_subject, &host_identity),
+        ready.replay_acquire_before_authorization(
+            &request,
+            &caller("caller:other-controller"),
+            &host_identity,
+        ),
+        ready.replay_acquire_before_authorization(
+            &request,
+            &caller_subject,
+            &host("host:runner-02"),
+        ),
+    ] {
+        assert_eq!(result, Err(StoreError::IdempotencyConflict));
+        let conflict = result
+            .err()
+            .unwrap_or_else(|| panic!("conflicting pre-semantic replay unexpectedly succeeded"));
+        let rendered = format!("{conflict:?}");
+        assert!(!rendered.contains(original.lease_id().as_str()));
+        assert_eq!(
+            authority_row_counts(ready.test_connection()),
+            persisted_counts
+        );
+    }
     for result in [
         ready.begin_acquire(&changed, &caller_subject, &host_identity, &later_clock),
         ready.begin_acquire(
@@ -352,6 +479,70 @@ fn exact_replay_preserves_original_issuance_and_conflicts_disclose_nothing() {
             persisted_counts
         );
     }
+}
+
+#[test]
+fn presemantic_replay_conflict_precedes_expired_authorization_check() {
+    let fixture = Fixture::new();
+    let mut ready = fixture.ready();
+    let request = fixture.request();
+    let caller_subject = caller("caller:local-controller");
+    let host_identity = host("host:runner-01");
+    ready
+        .begin_acquire(
+            &request,
+            &caller_subject,
+            &host_identity,
+            &clock(&ready, "2026-08-22T10:00:02Z", 42),
+        )
+        .unwrap_or_else(|error| panic!("begin: {error:?}"));
+
+    let mut expired = request;
+    expired.work_order_authorization.expires_at = stamp("2026-08-22T09:00:00Z");
+    assert!(
+        expired
+            .validate_authorization(&stamp("2026-08-22T10:00:02Z"))
+            .is_err()
+    );
+
+    assert_eq!(
+        ready.replay_acquire_before_authorization(&expired, &caller_subject, &host_identity,),
+        Err(StoreError::IdempotencyConflict)
+    );
+}
+
+#[test]
+fn foreign_presemantic_replay_is_opaque_before_corrupt_lease_reconstruction() {
+    let fixture = Fixture::new();
+    let mut ready = fixture.ready();
+    let request = fixture.request();
+    let caller_subject = caller("caller:local-controller");
+    let host_identity = host("host:runner-01");
+    let first = ready
+        .begin_acquire(
+            &request,
+            &caller_subject,
+            &host_identity,
+            &clock(&ready, "2026-08-22T10:00:02Z", 42),
+        )
+        .unwrap_or_else(|error| panic!("begin: {error:?}"));
+    let lease_id = first.outcome().lease_id().clone();
+    ready
+        .test_connection_mut()
+        .execute(
+            "UPDATE leases SET workspace_id = 'corrupt-workspace' WHERE lease_id = ?1",
+            [lease_id.as_str()],
+        )
+        .unwrap_or_else(|error| panic!("corrupt lease: {error}"));
+
+    assert_eq!(
+        ready.replay_acquire_before_authorization(
+            &request,
+            &caller("caller:foreign-controller"),
+            &host_identity,
+        ),
+        Err(StoreError::IdempotencyConflict)
+    );
 }
 
 #[test]
@@ -665,7 +856,12 @@ fn installation_schema_and_migration_identity_fail_closed() {
     drop(fixture.ready());
     let other = InstallationUid::generate().unwrap_or_else(|error| panic!("uid: {error}"));
     assert!(matches!(
-        RecoveringStore::open(&fixture.paths, &other, &stamp("2026-08-22T11:00:00Z")),
+        RecoveringStore::open(
+            &fixture.paths,
+            &other,
+            &stamp("2026-08-22T11:00:00Z"),
+            super::ServiceStartEvidence::test_fixture()
+        ),
         Err(StoreError::InstallationMismatch)
     ));
 
@@ -683,7 +879,8 @@ fn installation_schema_and_migration_identity_fail_closed() {
         RecoveringStore::open(
             &fixture.paths,
             &fixture.installation,
-            &stamp("2026-08-22T11:00:01Z")
+            &stamp("2026-08-22T11:00:01Z"),
+            super::ServiceStartEvidence::test_fixture()
         ),
         Err(StoreError::MigrationChecksumMismatch)
     ));
@@ -693,14 +890,15 @@ fn installation_schema_and_migration_identity_fail_closed() {
     let connection = Connection::open(future.paths.automation_lease_store())
         .unwrap_or_else(|error| panic!("future open: {error}"));
     connection
-        .pragma_update(None, "user_version", 4)
+        .pragma_update(None, "user_version", 5)
         .unwrap_or_else(|error| panic!("future version: {error}"));
     drop(connection);
     assert!(matches!(
         RecoveringStore::open(
             &future.paths,
             &future.installation,
-            &stamp("2026-08-22T11:00:02Z")
+            &stamp("2026-08-22T11:00:02Z"),
+            super::ServiceStartEvidence::test_fixture()
         ),
         Err(StoreError::UnsupportedSchema)
     ));
@@ -763,4 +961,26 @@ fn sidecar(path: PathBuf, suffix: &str) -> PathBuf {
     let mut value = path.into_os_string();
     value.push(suffix);
     PathBuf::from(value)
+}
+
+fn tamper_boot_identity(connection: &Connection, generation: i64, new_identity: Option<&str>) {
+    let trigger_sql = scalar::<String>(
+        connection,
+        "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'service_generations_boot_identity_update_immutable'",
+    );
+    connection
+        .execute(
+            "DROP TRIGGER IF EXISTS service_generations_boot_identity_update_immutable",
+            [],
+        )
+        .unwrap_or_else(|error| panic!("drop trigger: {error}"));
+    connection
+        .execute(
+            "UPDATE service_generations SET boot_identity = ?1 WHERE service_generation = ?2",
+            rusqlite::params![new_identity, generation],
+        )
+        .unwrap_or_else(|error| panic!("update boot identity: {error}"));
+    connection
+        .execute_batch(&trigger_sql)
+        .unwrap_or_else(|error| panic!("recreate trigger: {error}"));
 }

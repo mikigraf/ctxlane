@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/mikigraf/ctxlane/main/schemas/ctxlane.execution-request.v1.schema.json",
+  "title": "ctxlane execution admission request v1",
+  "description": "Private local request for the bounded, credential-free fixed-fake provider harness.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "operation",
+    "request_id",
+    "lease_id",
+    "service_generation"
+  ],
+  "properties": {
+    "schema": { "const": "ctxlane.execution-request/v1" },
+    "operation": { "const": "provider-harness" },
+    "request_id": { "$ref": "#/$defs/requestId" },
+    "lease_id": { "$ref": "#/$defs/leaseId" },
+    "service_generation": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "approved_harness_args": {
+      "oneOf": [
+        { "const": [] },
+        { "const": ["--session", "fixed"] }
+      ]
+    }
+  },
+  "$defs": {
+    "requestId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$(?![\\s\\S])"
+    },
+    "leaseId": {
+      "type": "string",
+      "pattern": "^lease_[0-7][0-9A-HJKMNP-TV-Z]{25}$(?![\\s\\S])"
+    }
+  }
+}

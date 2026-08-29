@@ -1,0 +1,10 @@
+PRAGMA foreign_keys=ON;
+.read schema_v1.sql
+.read schema_v2.sql
+.read schema_v3.sql
+.read schema_v4.sql
+.read schema_v4_revisions.sql
+.read schema_v4_writer_guards.sql
+.read schema_v4_recovery_proofs.sql
+.read schema_v4_operation_journal.sql
+PRAGMA foreign_key_check;

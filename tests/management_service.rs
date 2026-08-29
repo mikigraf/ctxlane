@@ -566,6 +566,7 @@ fn codex_wif_edit_cannot_enable_inapplicable_credential_controls() {
                 allowed_environments: BTreeSet::from(["local-development".to_owned()]),
                 allowed_workload_labels: BTreeMap::new(),
                 workload_identity_context: None,
+                trust: None,
                 minimum_codex_version: "0.148.0".to_owned(),
             }),
         },

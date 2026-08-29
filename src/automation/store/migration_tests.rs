@@ -45,6 +45,7 @@ impl Fixture {
             &self.paths,
             &self.installation,
             &stamp("2026-08-22T10:00:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("open: {error:?}"))
         .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -98,7 +99,210 @@ fn seed_requested(ready: &mut ReadyStore, request: &IdentityLeaseRequest, monoto
         .unwrap_or_else(|error| panic!("seed request: {error:?}"));
 }
 
+pub(super) fn downgrade_to_frozen_v3(connection: &Connection) {
+    let reference = Connection::open_in_memory()
+        .unwrap_or_else(|error| panic!("open reference schema: {error}"));
+    reference
+        .execute_batch(include_str!("schema_v1.sql"))
+        .unwrap_or_else(|error| panic!("load v1 schema: {error}"));
+    reference
+        .execute_batch(include_str!("schema_v2.sql"))
+        .unwrap_or_else(|error| panic!("load v2 schema: {error}"));
+    reference
+        .execute_batch(include_str!("schema_v3.sql"))
+        .unwrap_or_else(|error| panic!("load v3 schema: {error}"));
+
+    let table_sql: String = reference
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'lease_processes'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| panic!("query lease_processes table: {error}"));
+
+    let recovery_sql: String = reference
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'lease_processes_recovery'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| panic!("query lease_processes_recovery index: {error}"));
+
+    let one_live_sql: String = reference
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'lease_processes_one_live'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| panic!("query lease_processes_one_live index: {error}"));
+
+    let lease_state_sql: String = reference
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'lease_processes_lease_state'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| panic!("query lease_processes_lease_state index: {error}"));
+
+    connection
+        .execute_batch(
+            "DROP TRIGGER process_recovery_proofs_insert_validation;
+             DROP TRIGGER process_recovery_proofs_immutable_update;
+             DROP INDEX process_recovery_proofs_process_committed;
+             DROP INDEX process_recovery_proofs_lease_observed;
+             DROP INDEX process_recovery_proofs_resolver_phase;
+             DROP TABLE process_recovery_proofs;
+             DROP TABLE lifecycle_operation_binding;
+             DROP TABLE lifecycle_operation_journal;
+             DROP INDEX service_generations_generation_boot;
+             DROP TRIGGER audit_events_process_detail_required;
+             DROP TRIGGER audit_events_process_fencing_validation;
+             DROP TRIGGER audit_events_process_binding_validation;
+             DROP TRIGGER audit_events_process_exited_closed_required;
+             DROP TRIGGER audit_events_process_launch_start_closed_null;
+             DROP TRIGGER audit_events_non_process_detail_rejection;
+             DROP INDEX process_event_details_process;
+             DROP INDEX process_event_details_session;
+             DROP TRIGGER process_event_details_format_insert;
+             DROP TRIGGER process_event_details_immutable;
+             DROP TABLE process_event_details;
+             DROP TRIGGER service_generations_boot_identity_insert_validation;
+             DROP TRIGGER service_generations_boot_identity_update_immutable;
+             DROP TRIGGER service_generations_boot_identity_ready_validation;
+             DROP TRIGGER lease_processes_format1_legacy_transition;
+             DROP TRIGGER lease_processes_format2_transition_only;
+             DROP TRIGGER lease_processes_format2_binding_insert;
+             DROP TRIGGER lease_processes_format2_binding_update;
+             DROP INDEX lease_processes_execution_request;
+             DROP INDEX lease_processes_session_history;
+             DROP INDEX lease_processes_session_create;
+             DROP TRIGGER lease_session_revisions_snapshot_insert;
+             DROP TRIGGER lease_session_revisions_immutable_update;
+             DROP TRIGGER lease_session_revisions_delete_guard;
+             DROP INDEX lease_session_revisions_lease;
+             DROP TABLE lease_session_revisions;
+             DROP TRIGGER lease_process_revisions_snapshot_insert;
+             DROP TRIGGER lease_process_revisions_immutable_update;
+             DROP TRIGGER lease_process_revisions_delete_guard;
+             DROP INDEX lease_process_revisions_lease;
+             DROP INDEX lease_process_revisions_session;
+             DROP TABLE lease_process_revisions;
+             DROP INDEX lease_processes_recovery;
+             DROP INDEX lease_processes_one_live;
+             DROP INDEX lease_processes_lease_state;
+             ALTER TABLE lease_processes RENAME TO lease_processes_v4;",
+        )
+        .unwrap_or_else(|error| panic!("downgrade v3 fixture drops: {error}"));
+
+    connection
+        .execute_batch(&table_sql)
+        .unwrap_or_else(|error| panic!("create reference lease_processes table: {error}"));
+
+    connection
+        .execute_batch(
+            "INSERT INTO lease_processes (
+                process_id, lease_id, service_generation, state, process_id_number, process_identity,
+                execution_handle, worker_identity, observed_fencing_generation,
+                launch_intent_at_utc, launch_intent_at_seconds, launch_intent_at_nanos,
+                started_at_utc, started_at_seconds, started_at_nanos,
+                stop_requested_at_utc, stop_requested_at_seconds, stop_requested_at_nanos,
+                ended_at_utc, ended_at_seconds, ended_at_nanos, exit_code
+             )
+             SELECT
+                process_id, lease_id, service_generation, state, process_id_number, process_identity,
+                execution_handle, worker_identity, observed_fencing_generation,
+                launch_intent_at_utc, launch_intent_at_seconds, launch_intent_at_nanos,
+                started_at_utc, started_at_seconds, started_at_nanos,
+                stop_requested_at_utc, stop_requested_at_seconds, stop_requested_at_nanos,
+                ended_at_utc, ended_at_seconds, ended_at_nanos, exit_code
+             FROM lease_processes_v4;
+             DROP TABLE lease_processes_v4;",
+        )
+        .unwrap_or_else(|error| panic!("migrate v4 data: {error}"));
+
+    connection
+        .execute_batch(&recovery_sql)
+        .unwrap_or_else(|error| panic!("create reference lease_processes_recovery index: {error}"));
+
+    connection
+        .execute_batch(&one_live_sql)
+        .unwrap_or_else(|error| panic!("create reference lease_processes_one_live index: {error}"));
+
+    connection
+        .execute_batch(&lease_state_sql)
+        .unwrap_or_else(|error| {
+            panic!("create reference lease_processes_lease_state index: {error}")
+        });
+
+    connection
+        .execute_batch(
+            "DROP TABLE lease_sessions;
+             DELETE FROM schema_migrations WHERE version = 4;
+             PRAGMA user_version = 3;",
+        )
+        .unwrap_or_else(|error| panic!("downgrade v3 fixture cleanup: {error}"));
+
+    assert_eq!(scalar::<i64>(connection, "PRAGMA user_version"), 3);
+    assert_eq!(
+        scalar::<i64>(connection, "SELECT count(*) FROM schema_migrations"),
+        3
+    );
+    assert_eq!(
+        scalar::<i64>(
+            connection,
+            "SELECT count(*) FROM sqlite_schema
+             WHERE name IN (
+                'audit_events_process_detail_required',
+                'audit_events_process_fencing_validation',
+                'audit_events_process_binding_validation',
+                'audit_events_process_exited_closed_required',
+                'audit_events_process_launch_start_closed_null',
+                'audit_events_non_process_detail_rejection',
+                'process_event_details',
+                'process_event_details_process',
+                'process_event_details_session',
+                'process_event_details_format_insert',
+                'process_event_details_immutable',
+                'service_generations_boot_identity_insert_validation',
+                'service_generations_boot_identity_update_immutable',
+                'service_generations_boot_identity_ready_validation',
+                'lease_processes_format1_legacy_transition',
+                'lease_processes_format2_transition_only',
+                'lease_processes_format2_binding_insert',
+                'lease_processes_format2_binding_update',
+                'lease_processes_execution_request',
+                'lease_processes_session_history',
+                'lease_processes_session_create',
+                'lease_sessions',
+                'lease_session_revisions',
+                'lease_session_revisions_lease',
+                'lease_session_revisions_snapshot_insert',
+                'lease_session_revisions_immutable_update',
+                'lease_session_revisions_delete_guard',
+                'lease_process_revisions',
+                'lease_process_revisions_lease',
+                'lease_process_revisions_session',
+                'lease_process_revisions_snapshot_insert',
+                'lease_process_revisions_immutable_update',
+                'lease_process_revisions_delete_guard',
+                'process_recovery_proofs',
+                'process_recovery_proofs_insert_validation',
+                'process_recovery_proofs_immutable_update',
+                'process_recovery_proofs_process_committed',
+                'process_recovery_proofs_lease_observed',
+                'process_recovery_proofs_resolver_phase',
+                'lifecycle_operation_journal',
+                'lifecycle_operation_journal_lease',
+                'service_generations_generation_boot'
+             )"
+        ),
+        0,
+        "all v4 recovery-proof objects must be absent after downgrade to frozen-v3"
+    );
+}
+
 fn downgrade_to_frozen_v1(connection: &Connection) {
+    downgrade_to_frozen_v3(connection);
     connection
         .execute_batch(
             "DROP TRIGGER capacity_reservations_insert_held;
@@ -133,6 +337,7 @@ fn downgrade_to_frozen_v1(connection: &Connection) {
 }
 
 pub(super) fn downgrade_to_frozen_v2(connection: &Connection) {
+    downgrade_to_frozen_v3(connection);
     connection
         .execute_batch(
             "DROP TRIGGER capacity_reservations_insert_held;
@@ -171,6 +376,7 @@ fn populated_frozen_v1_migrates_atomically_and_runtime_clock_guards_hold() {
         &fixture.paths,
         &fixture.installation,
         &stamp("2026-08-22T10:01:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("migrate v1: {error:?}"));
     drop(recovering);
@@ -180,10 +386,10 @@ fn populated_frozen_v1_migrates_atomically_and_runtime_clock_guards_hold() {
     connection
         .pragma_update(None, "foreign_keys", true)
         .unwrap_or_else(|error| panic!("foreign keys: {error}"));
-    assert_eq!(scalar::<i64>(&connection, "PRAGMA user_version"), 3);
+    assert_eq!(scalar::<i64>(&connection, "PRAGMA user_version"), 4);
     assert_eq!(
         scalar::<i64>(&connection, "SELECT count(*) FROM schema_migrations"),
-        3
+        4
     );
     assert_eq!(
         scalar::<i64>(&connection, "SELECT count(*) FROM lease_runtime_clocks"),
@@ -360,7 +566,8 @@ fn resolved_v1_without_a_trustworthy_high_water_rolls_back_byte_identically() {
         RecoveringStore::open(
             &fixture.paths,
             &fixture.installation,
-            &stamp("2026-08-22T10:01:00Z")
+            &stamp("2026-08-22T10:01:00Z"),
+            super::ServiceStartEvidence::test_fixture()
         ),
         Err(StoreError::IntegrityCheckFailed)
     ));
@@ -425,6 +632,7 @@ fn invalid_frozen_v1_is_qualified_before_the_first_v2_write() {
             &fixture.paths,
             &attempted_installation,
             &stamp("2026-08-22T10:01:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         );
         assert!(
             matches!(

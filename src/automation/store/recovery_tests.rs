@@ -48,8 +48,13 @@ impl Fixture {
     }
 
     fn recovering(&self, at: &str) -> RecoveringStore {
-        RecoveringStore::open(&self.paths, &self.installation, &stamp(at))
-            .unwrap_or_else(|error| panic!("open: {error:?}"))
+        RecoveringStore::open(
+            &self.paths,
+            &self.installation,
+            &stamp(at),
+            super::ServiceStartEvidence::test_fixture(),
+        )
+        .unwrap_or_else(|error| panic!("open: {error:?}"))
     }
 
     fn ready(&self) -> ReadyStore {
@@ -142,7 +147,8 @@ fn seed_request(
 pub(super) fn insert_running_evidence(connection: &Connection) {
     connection
         .execute_batch(
-            "INSERT INTO capacity_reservations (
+            "BEGIN IMMEDIATE;
+             INSERT INTO capacity_reservations (
                 reservation_id, lease_id, provider, profile_uid, authenticated_caller,
                 host_identity, tenant_id, capacity_dimension, capacity_key,
                 capacity_limit, slot, state, reserved_at_utc, reserved_at_seconds,
@@ -189,6 +195,20 @@ pub(super) fn insert_running_evidence(connection: &Connection) {
                 execution_handle, worker_identity, fencing_generation,
                 '2026-08-22T10:00:03Z', 1787392803, 0,
                 '2026-08-22T10:00:04Z', 1787392804, 0 FROM leases;
+             INSERT INTO process_event_details (
+                audit_event_id, lease_id, process_id, record_format_version,
+                session_id, execution_request_id, process_row_version,
+                session_row_version, exit_class
+             ) SELECT 'audit_00000000000000000000000003', p.lease_id,
+                p.process_id, 1, NULL, NULL, NULL, NULL, NULL
+             FROM lease_processes p WHERE p.process_id = 'process_00000000000000000000000000';
+             INSERT INTO process_event_details (
+                audit_event_id, lease_id, process_id, record_format_version,
+                session_id, execution_request_id, process_row_version,
+                session_row_version, exit_class
+             ) SELECT 'audit_00000000000000000000000004', p.lease_id,
+                p.process_id, 1, NULL, NULL, NULL, NULL, NULL
+             FROM lease_processes p WHERE p.process_id = 'process_00000000000000000000000000';
              UPDATE leases SET next_audit_sequence = 5, row_version = row_version + 1;
              INSERT INTO audit_events (
                 audit_event_id, lease_id, sequence, service_generation, event_type,
@@ -225,7 +245,8 @@ pub(super) fn insert_running_evidence(connection: &Connection) {
                 l.environment, l.authenticated_caller, l.host_identity,
                 l.fencing_generation, l.effective_policy_digest
              FROM leases l JOIN lease_requests r
-               ON r.request_record_id = l.request_record_id;",
+               ON r.request_record_id = l.request_record_id;
+             COMMIT;",
         )
         .unwrap_or_else(|error| panic!("running evidence: {error}"));
 }
@@ -233,7 +254,15 @@ pub(super) fn insert_running_evidence(connection: &Connection) {
 fn append_launch_intent(connection: &Connection) {
     connection
         .execute_batch(
-            "UPDATE leases SET next_audit_sequence = next_audit_sequence + 1;
+            "BEGIN;
+             INSERT INTO process_event_details (
+                audit_event_id, lease_id, process_id, record_format_version,
+                session_id, execution_request_id, process_row_version,
+                session_row_version, exit_class
+             ) SELECT 'audit_00000000000000000000000003', p.lease_id,
+                p.process_id, 1, NULL, NULL, NULL, NULL, NULL
+             FROM lease_processes p;
+             UPDATE leases SET next_audit_sequence = next_audit_sequence + 1;
              INSERT INTO audit_events (
                 audit_event_id, lease_id, sequence, service_generation, event_type,
                 outcome, lease_status, recovery_state, quarantined,
@@ -252,7 +281,8 @@ fn append_launch_intent(connection: &Connection) {
                 p.observed_fencing_generation, l.effective_policy_digest
              FROM leases l JOIN lease_requests r
                ON r.request_record_id = l.request_record_id
-             JOIN lease_processes p ON p.lease_id = l.lease_id;",
+             JOIN lease_processes p ON p.lease_id = l.lease_id;
+             COMMIT;",
         )
         .unwrap_or_else(|error| panic!("launch audit: {error}"));
 }
@@ -260,7 +290,15 @@ fn append_launch_intent(connection: &Connection) {
 fn append_process_exit(connection: &Connection) {
     connection
         .execute_batch(
-            "UPDATE leases SET next_audit_sequence = next_audit_sequence + 1;
+            "BEGIN;
+             INSERT INTO process_event_details (
+                audit_event_id, lease_id, process_id, record_format_version,
+                session_id, execution_request_id, process_row_version,
+                session_row_version, exit_class
+             ) SELECT 'audit_00000000000000000000000005', p.lease_id,
+                p.process_id, 1, NULL, NULL, NULL, NULL, 'GRACEFUL'
+             FROM lease_processes p;
+             UPDATE leases SET next_audit_sequence = next_audit_sequence + 1;
              INSERT INTO audit_events (
                 audit_event_id, lease_id, sequence, service_generation, event_type,
                 outcome, lease_status, recovery_state, quarantined,
@@ -280,9 +318,30 @@ fn append_process_exit(connection: &Connection) {
                 l.fencing_generation, l.effective_policy_digest, l.reason_code
              FROM leases l JOIN lease_requests r
                ON r.request_record_id = l.request_record_id
-             JOIN lease_processes p ON p.lease_id = l.lease_id;",
+             JOIN lease_processes p ON p.lease_id = l.lease_id;
+             COMMIT;",
         )
         .unwrap_or_else(|error| panic!("exit audit: {error}"));
+}
+
+fn corrupt_lease_process<F>(connection: &Connection, corruption: F)
+where
+    F: FnOnce(&Connection) -> rusqlite::Result<()>,
+{
+    let trigger_sql = connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='lease_processes_format1_legacy_transition'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_else(|error| panic!("read trigger: {error}"));
+    connection
+        .execute("DROP TRIGGER lease_processes_format1_legacy_transition", [])
+        .unwrap_or_else(|error| panic!("drop trigger: {error}"));
+    corruption(connection).unwrap_or_else(|error| panic!("corruption: {error}"));
+    connection
+        .execute_batch(&trigger_sql)
+        .unwrap_or_else(|error| panic!("recreate trigger: {error}"));
 }
 
 #[test]
@@ -454,9 +513,6 @@ fn each_unresolved_state_independently_blocks_readiness_until_resolved() {
                 connection
                     .execute_batch(
                         "UPDATE lease_processes SET state = 'EXITED',
-                            started_at_utc = '2026-08-22T10:00:04Z',
-                            started_at_seconds = launch_intent_at_seconds,
-                            started_at_nanos = 0,
                             ended_at_utc = '2026-08-22T10:01:02Z',
                             ended_at_seconds = 1787392862,
                             ended_at_nanos = 0;",
@@ -636,17 +692,11 @@ fn frozen_v2_terminal_partial_capacity_without_marker_recovers_to_ready() {
             &stamp("2026-08-22T10:00:03Z"),
         )
         .unwrap_or_else(|error| panic!("refuse: {error:?}"));
+    super::migration_tests::downgrade_to_frozen_v2(ready.test_connection());
     ready
         .test_connection()
         .execute_batch(
-            "DROP TRIGGER capacity_reservations_insert_held;
-             DROP TRIGGER capacity_reservations_transition_only;
-             DROP TRIGGER capacity_reservations_delete_released;
-             DROP INDEX capacity_reservations_lease_state;
-             DROP INDEX lease_processes_lease_state;
-             DELETE FROM schema_migrations WHERE version = 3;
-             PRAGMA user_version = 2;
-             INSERT INTO capacity_reservations (
+            "INSERT INTO capacity_reservations (
                 reservation_id, lease_id, provider, profile_uid, authenticated_caller,
                 host_identity, tenant_id, capacity_dimension, capacity_key,
                 capacity_limit, slot, state, reserved_at_utc, reserved_at_seconds,
@@ -744,23 +794,55 @@ fn recovery_rejects_corrupt_process_evidence_without_exposing_it() {
         let recovering = fixture.recovering("2026-08-22T10:01:00Z");
         let connection = recovering.test_connection();
         match corruption {
-            ProcessCorruption::Identifier => connection.execute_batch(
-                "PRAGMA ignore_check_constraints = ON;
-                 UPDATE lease_processes SET process_id = 'process_NOT-CROCKFORD';
-                 PRAGMA ignore_check_constraints = OFF;",
-            ),
-            ProcessCorruption::Fence => connection
-                .execute_batch("UPDATE lease_processes SET observed_fencing_generation = 2;"),
-            ProcessCorruption::Worker => connection
-                .execute_batch("UPDATE lease_processes SET worker_identity = 'worker:different';"),
-            ProcessCorruption::MissingIdentity => connection.execute_batch(
-                "UPDATE lease_processes SET process_id_number = NULL, process_identity = NULL;",
-            ),
-            ProcessCorruption::TimestampTuple => connection.execute_batch(
-                "UPDATE lease_processes SET started_at_seconds = started_at_seconds + 1;",
-            ),
+            ProcessCorruption::Identifier => {
+                corrupt_lease_process(connection, |conn| {
+                    conn.execute("DELETE FROM process_event_details", [])?;
+                    conn.execute("PRAGMA ignore_check_constraints = ON", [])?;
+                    conn.execute(
+                        "UPDATE lease_processes SET process_id = 'process_NOT-CROCKFORD'",
+                        [],
+                    )?;
+                    conn.execute("PRAGMA ignore_check_constraints = OFF", [])?;
+                    Ok(())
+                });
+            }
+            ProcessCorruption::Fence => {
+                corrupt_lease_process(connection, |conn| {
+                    conn.execute(
+                        "UPDATE lease_processes SET observed_fencing_generation = 2",
+                        [],
+                    )
+                    .map(|_| ())
+                });
+            }
+            ProcessCorruption::Worker => {
+                corrupt_lease_process(connection, |conn| {
+                    conn.execute(
+                        "UPDATE lease_processes SET worker_identity = 'worker:different'",
+                        [],
+                    )
+                    .map(|_| ())
+                });
+            }
+            ProcessCorruption::MissingIdentity => {
+                corrupt_lease_process(connection, |conn| {
+                    conn.execute(
+                        "UPDATE lease_processes SET process_id_number = NULL, process_identity = NULL",
+                        [],
+                    )
+                    .map(|_| ())
+                });
+            }
+            ProcessCorruption::TimestampTuple => {
+                corrupt_lease_process(connection, |conn| {
+                    conn.execute(
+                        "UPDATE lease_processes SET started_at_seconds = started_at_seconds + 1",
+                        [],
+                    )
+                    .map(|_| ())
+                });
+            }
         }
-        .unwrap_or_else(|error| panic!("corrupt {corruption:?}: {error}"));
         assert!(
             matches!(
                 recovering.recovery_candidates(

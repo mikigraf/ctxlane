@@ -1,7 +1,7 @@
 use crate::automation::{
     contracts::{
-        CallerSubject, FencingGeneration, HostIdentity, LeaseId, ProfileRef, ProfileUid, Provider,
-        Sha256Digest, UtcTimestamp,
+        AgentRole, CallerSubject, FencingGeneration, HostIdentity, LeaseId, ProfileRef, ProfileUid,
+        Provider, Sha256Digest, UtcTimestamp,
     },
     lease::{
         LeaseResolution, LeaseSnapshot, MonotonicMoment, PersistedLeaseState,
@@ -85,6 +85,11 @@ impl LeaseSnapshot {
     #[must_use]
     pub(crate) const fn provider(&self) -> Provider {
         self.binding.provider
+    }
+
+    #[must_use]
+    pub(crate) const fn role(&self) -> AgentRole {
+        self.binding.role
     }
 
     #[must_use]

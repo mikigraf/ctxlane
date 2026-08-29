@@ -6,8 +6,20 @@ contracts for the optional ctxlane automation identity plane:
 - `ctxlane.work-order-authorization/v1`
 - `ctxlane.identity-lease-request/v1`
 - `ctxlane.identity-lease/v1`
+- `ctxlane.lease-view/v1` (capability-free MCP projection)
+- `ctxlane.identity-lease-inspect/v1` (MCP inspection parameters)
+- `ctxlane.identity-lease-renew/v1` (MCP renewal parameters)
+- `ctxlane.identity-lease-renew-acknowledgement/v1` (authenticated harness acknowledgement)
+- `ctxlane.identity-lease-revoke/v1` (MCP revocation parameters)
+- `ctxlane.identity-lease-close/v1` (MCP closure parameters)
+- `ctxlane.identity-lease-lifecycle-private/v1` (authenticated private lifecycle request/response envelopes)
 - `ctxlane.automation-readiness/v1`
 - `ctxlane.automation-error/v1`
+- `ctxlane.profile-list/v1`
+- `ctxlane.service-health/v1`
+- `ctxlane.service-metrics/v1` (body-free generation-local diagnostics)
+- `ctxlane.execution-request/v1` (local fixed-fake admission request)
+- `ctxlane.execution-result/v1` (local fixed-fake admission result)
 
 The contracts are controller-neutral. Runmill, ASF, or another trusted
 controller may integrate with them, but none is a dependency of standalone
@@ -24,7 +36,19 @@ authority-bearing changes require a new major schema.
 
 [`examples/`](examples/) contains complete valid examples for the signed
 authorization, lease request, active and refused leases, ready and not-ready
-results, the explicit development-exception path, and an automation error.
+results, the explicit development-exception path, an automation error, a
+profile list, a service health result, lifecycle parameters, lifecycle
+acknowledgement, capability-free renewal/terminal views, and the bounded
+fixed-fake execution request/result. Lifecycle
+receipts reuse `ctxlane.lease-view/v1`; they never add an execution handle,
+fencing generation, row version, credential, or path.
+The private lifecycle envelope is a separate authenticated-channel contract:
+its full nested identity lease is rejected before dispatch unless Linux
+per-record credentials and the retained process attestation are revalidated.
+The Linux service now validates these envelopes against the durable lifecycle
+journal for renew, close, and operator-revoke. The public MCP surface remains
+refusal-only, and the private route is still an unqualified development
+boundary; the schema alone never grants mutation authority.
 [`work-order-signing-vector.v1.json`](examples/work-order-signing-vector.v1.json)
 contains a public test key, exact canonical message, payload digest, signature,
 and canonical request digest. It contains no private key.
@@ -46,6 +70,20 @@ the canonical UTC shape and relational timestamp checks documented below.
 Generic annotation-only validation is insufficient; the repository gate
 registers its own mandatory calendar checker so validation does not depend on
 optional `jsonschema` packages.
+
+The execution contracts cover only the private local fixed-fake admission
+request/result implemented by the service. Execution status/termination and
+authenticated transport request/response envelopes remain private and
+unimplemented; no public schema is implied for them here.
+
+The service-metrics projection is intentionally not a hosted telemetry
+protocol. It contains only generation-local counters and cumulative latency
+totals for acquisition, readiness, principal mismatch, and caller
+authentication outcomes. It has no labels or fields for profiles, principals,
+repositories, callers, lease IDs, request IDs, credentials, prompts, model
+output, or execution handles. An operator may export it to a local sink when
+that sink is explicitly configured; the counters are not an authority input
+and reset on service restart.
 
 ## Canonical request digest
 

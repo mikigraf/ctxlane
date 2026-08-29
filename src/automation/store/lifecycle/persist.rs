@@ -12,10 +12,15 @@ use crate::automation::{
 
 use super::super::{
     StoreError,
-    ids::{AUDIT_PREFIX, allocate_id},
+    ids::{AUDIT_PREFIX, COLLISION_RETRIES, allocate_id, random_id},
     load::LoadedLease,
     records::{StoredTimestamp, refusal_label},
 };
+
+enum AuditIdAllocationStrategy<'a> {
+    Database,
+    Preallocated(&'a AuditCandidates),
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::automation::store) enum AuditActor<'a> {
@@ -57,6 +62,28 @@ impl AuditActor<'_> {
             Self::AuthenticatedControl(_) => Self::Service,
             actor => actor,
         }
+    }
+}
+
+pub(in crate::automation::store) struct AuditCandidates {
+    candidates: [String; COLLISION_RETRIES],
+}
+
+impl AuditCandidates {
+    pub(in crate::automation::store) fn new() -> Result<Self, StoreError> {
+        let mut candidates_vec = Vec::with_capacity(COLLISION_RETRIES);
+        for _ in 0..COLLISION_RETRIES {
+            let candidate = random_id(AUDIT_PREFIX).map_err(|()| StoreError::EntropyUnavailable)?;
+            candidates_vec.push(candidate);
+        }
+        let candidates = candidates_vec
+            .try_into()
+            .map_err(|_| StoreError::IntegrityCheckFailed)?;
+        Ok(Self { candidates })
+    }
+
+    pub(in crate::automation::store) fn as_slice(&self) -> &[String] {
+        &self.candidates
     }
 }
 
@@ -109,6 +136,46 @@ pub(in crate::automation::store) fn persist(
     actor: AuditActor<'_>,
     current_generation: ServiceClockGeneration,
 ) -> Result<u64, StoreError> {
+    persist_inner(
+        transaction,
+        loaded,
+        after,
+        event_at,
+        actor,
+        current_generation,
+        &AuditIdAllocationStrategy::Database,
+    )
+}
+
+pub(in crate::automation::store) fn persist_with_audit_candidates(
+    transaction: &Transaction<'_>,
+    loaded: &LoadedLease,
+    after: &LeaseSnapshot,
+    event_at: &UtcTimestamp,
+    actor: AuditActor<'_>,
+    current_generation: ServiceClockGeneration,
+    audit_candidates: &AuditCandidates,
+) -> Result<u64, StoreError> {
+    persist_inner(
+        transaction,
+        loaded,
+        after,
+        event_at,
+        actor,
+        current_generation,
+        &AuditIdAllocationStrategy::Preallocated(audit_candidates),
+    )
+}
+
+fn persist_inner(
+    transaction: &Transaction<'_>,
+    loaded: &LoadedLease,
+    after: &LeaseSnapshot,
+    event_at: &UtcTimestamp,
+    actor: AuditActor<'_>,
+    current_generation: ServiceClockGeneration,
+    allocation_strategy: &AuditIdAllocationStrategy<'_>,
+) -> Result<u64, StoreError> {
     let before = &loaded.snapshot;
     let event = transition_event(before, after)?;
     if event.is_none() && before.persisted_state() != after.persisted_state() {
@@ -145,7 +212,7 @@ pub(in crate::automation::store) fn persist(
         update_clock(transaction, loaded, &projection, after)?;
     }
     if let Some(event) = event {
-        insert_audit(
+        insert_audit_with_strategy(
             transaction,
             loaded,
             &projection,
@@ -154,6 +221,7 @@ pub(in crate::automation::store) fn persist(
             actor,
             current_generation,
             new_row_version,
+            allocation_strategy,
         )?;
     }
     Ok(new_row_version)
@@ -451,7 +519,7 @@ fn update_clock(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_audit(
+fn insert_audit_with_strategy(
     transaction: &Transaction<'_>,
     loaded: &LoadedLease,
     projection: &Projection<'_>,
@@ -460,12 +528,62 @@ fn insert_audit(
     actor: AuditActor<'_>,
     current_generation: ServiceClockGeneration,
     new_row_version: u64,
+    allocation_strategy: &AuditIdAllocationStrategy<'_>,
 ) -> Result<(), StoreError> {
-    let audit_id = allocate_id(
+    let audit_id = match allocation_strategy {
+        AuditIdAllocationStrategy::Database => allocate_id(
+            transaction,
+            AUDIT_PREFIX,
+            "SELECT EXISTS(SELECT 1 FROM audit_events WHERE audit_event_id = ?1)",
+        )?,
+        AuditIdAllocationStrategy::Preallocated(candidates) => {
+            choose_audit_candidate(transaction, candidates.as_slice())?
+        }
+    };
+    insert_audit_event(
         transaction,
-        AUDIT_PREFIX,
-        "SELECT EXISTS(SELECT 1 FROM audit_events WHERE audit_event_id = ?1)",
-    )?;
+        loaded,
+        projection,
+        event,
+        now,
+        actor,
+        current_generation,
+        new_row_version,
+        &audit_id,
+    )
+}
+
+fn choose_audit_candidate(
+    transaction: &Transaction<'_>,
+    candidates: &[String],
+) -> Result<String, StoreError> {
+    for candidate in candidates {
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit_events WHERE audit_event_id = ?1)",
+                [candidate],
+                |row| row.get(0),
+            )
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
+        if !exists {
+            return Ok(candidate.clone());
+        }
+    }
+    Err(StoreError::IdentifierCollision)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_audit_event(
+    transaction: &Transaction<'_>,
+    loaded: &LoadedLease,
+    projection: &Projection<'_>,
+    event: TransitionEvent,
+    now: &StoredTimestamp<'_>,
+    actor: AuditActor<'_>,
+    current_generation: ServiceClockGeneration,
+    new_row_version: u64,
+    audit_id: &str,
+) -> Result<(), StoreError> {
     let authority = projection.authority;
     let inserted = transaction
         .execute(

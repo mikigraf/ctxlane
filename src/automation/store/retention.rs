@@ -122,6 +122,38 @@ impl ReadyStore {
                     &candidate.lease_id,
                 )?)?)
                 .ok_or(StoreError::IntegrityCheckFailed)?;
+            transaction
+                .execute(
+                    "DELETE FROM lease_process_revisions WHERE lease_id = ?1",
+                    [&candidate.lease_id],
+                )
+                .map_err(|_| StoreError::DatabaseUnavailable)?;
+            transaction
+                .execute(
+                    "DELETE FROM lease_sessions WHERE lease_id = ?1",
+                    [&candidate.lease_id],
+                )
+                .map_err(|_| StoreError::DatabaseUnavailable)?;
+            transaction
+                .execute(
+                    "DELETE FROM lease_session_revisions WHERE lease_id = ?1",
+                    [&candidate.lease_id],
+                )
+                .map_err(|_| StoreError::DatabaseUnavailable)?;
+            // The journal deliberately keeps an ON DELETE RESTRICT foreign
+            // key.  Delete only expired committed receipts in this same
+            // transaction; pending recovery rows and receipts that have not
+            // reached their retention deadline excluded the candidate above.
+            transaction
+                .execute(
+                    "DELETE FROM lifecycle_operation_journal
+                     WHERE lease_id = ?1 AND state = 'COMMITTED'
+                       AND (retention_until_seconds < ?2
+                            OR (retention_until_seconds = ?2
+                                AND retention_until_nanos <= ?3))",
+                    params![candidate.lease_id, cutoff.seconds, cutoff.nanos],
+                )
+                .map_err(|_| StoreError::DatabaseUnavailable)?;
             reservations = reservations
                 .checked_add(count(delete_for_lease(
                     &transaction,
@@ -215,6 +247,32 @@ fn candidates(
                     WHERE a.lease_id = l.lease_id
                       AND (a.event_at_seconds > ?3
                            OR (a.event_at_seconds = ?3 AND a.event_at_nanos > ?4))
+               )
+               AND NOT EXISTS (
+                    SELECT 1 FROM lease_sessions s
+                    WHERE s.lease_id = l.lease_id AND s.state <> 'CLOSED'
+               )
+               AND NOT EXISTS (
+                    SELECT 1 FROM lease_sessions s
+                    WHERE s.lease_id = l.lease_id
+                      AND (s.closed_at_seconds > ?3
+                           OR (s.closed_at_seconds = ?3
+                               AND s.closed_at_nanos > ?4))
+               )
+               AND NOT EXISTS (
+                    SELECT 1 FROM process_recovery_proofs p
+                    WHERE p.lease_id = l.lease_id
+                      AND (p.observed_at_seconds > ?3
+                           OR (p.observed_at_seconds = ?3
+                               AND p.observed_at_nanos > ?4))
+               )
+               AND NOT EXISTS (
+                    SELECT 1 FROM lifecycle_operation_journal j
+                    WHERE j.lease_id = l.lease_id
+                      AND (j.state = 'PENDING'
+                           OR j.retention_until_seconds > ?3
+                           OR (j.retention_until_seconds = ?3
+                               AND j.retention_until_nanos > ?4))
                )
              ORDER BY l.lease_id",
         )

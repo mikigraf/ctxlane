@@ -1,5 +1,6 @@
 use std::{fmt::Debug, str::FromStr};
 
+use rusqlite::params;
 use tempfile::TempDir;
 
 use crate::{
@@ -40,6 +41,7 @@ impl Fixture {
             &self.paths,
             &self.profile.installation,
             &stamp("2026-08-22T10:00:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("open: {error:?}"))
         .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -145,6 +147,50 @@ fn counts(ready: &ReadyStore) -> (i64, i64, i64) {
         .unwrap_or_else(|error| panic!("counts: {error}"))
 }
 
+fn insert_lifecycle_journal(
+    ready: &mut ReadyStore,
+    request_id: &str,
+    lease_id: &crate::automation::contracts::LeaseId,
+    state: &str,
+    retention_until: &str,
+) {
+    let retention_seconds = ready
+        .test_connection()
+        .query_row(
+            "SELECT CAST(strftime('%s', ?1) AS INTEGER)",
+            [retention_until],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or_else(|error| panic!("retention timestamp: {error}"));
+    let pending = state == "PENDING";
+    ready
+        .test_connection()
+        .execute(
+            "INSERT INTO lifecycle_operation_journal (
+                client_request_id, operation, lease_id,
+                caller_subject, host_identity, reason, state,
+                expected_row_version, committed_row_version,
+                outcome_json, reserved_at_utc, reserved_at_seconds,
+                reserved_at_nanos, retention_until_utc,
+                retention_until_seconds, retention_until_nanos
+             ) VALUES (
+                ?1, 'lease-renew', ?2, 'caller:local-controller',
+                'host:runner-01', NULL, ?3, 1, ?4, ?5,
+                '2026-08-22T10:00:03Z', 1787392803, 0, ?6, ?7, 0
+             )",
+            params![
+                request_id,
+                lease_id.as_str(),
+                state,
+                (!pending).then_some(1_i64),
+                (!pending).then(|| b"{}".to_vec()),
+                retention_until,
+                retention_seconds,
+            ],
+        )
+        .unwrap_or_else(|error| panic!("insert lifecycle journal: {error}"));
+}
+
 #[test]
 fn no_op_then_eligible_prune_records_exact_redacted_summary() {
     let fixture = Fixture::new();
@@ -202,6 +248,95 @@ fn no_op_then_eligible_prune_records_exact_redacted_summary() {
     assert_eq!(summary.7, "2026-08-22T10:00:02Z");
     assert_eq!(summary.8, "2026-08-22T10:00:03Z");
     assert_eq!((summary.9, summary.10), (None, None));
+}
+
+#[test]
+fn committed_lifecycle_receipt_blocks_until_retention_then_prunes_atomically() {
+    let fixture = Fixture::new();
+    let mut ready = fixture.ready();
+    let request = fixture.request();
+    let lease_id = seed_refused(&mut ready, &request);
+
+    insert_lifecycle_journal(
+        &mut ready,
+        request.client_request_id.as_str(),
+        &lease_id,
+        "COMMITTED",
+        "2026-09-10T00:00:00Z",
+    );
+    let blocked = ready
+        .prune_retained(&stamp("2026-09-10T10:00:00Z"))
+        .unwrap_or_else(|error| panic!("blocked receipt prune: {error:?}"));
+    assert!(!blocked.changed());
+    assert_eq!(counts(&ready).0, 1);
+    assert_eq!(
+        ready
+            .test_connection()
+            .query_row(
+                "SELECT count(*) FROM lifecycle_operation_journal",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or_else(|error| panic!("receipt count: {error}")),
+        1
+    );
+
+    ready
+        .test_connection()
+        .execute(
+            "UPDATE lifecycle_operation_journal
+             SET retention_until_utc = '2026-08-30T00:00:00Z',
+                 retention_until_seconds = 1788048000
+             WHERE client_request_id = ?1 AND operation = 'lease-renew'",
+            [request.client_request_id.as_str()],
+        )
+        .unwrap_or_else(|error| panic!("expire receipt: {error}"));
+    let pruned = ready
+        .prune_retained(&stamp("2026-09-10T10:00:00Z"))
+        .unwrap_or_else(|error| panic!("expired receipt prune: {error:?}"));
+    assert_eq!(pruned.deleted_leases(), 1);
+    assert_eq!(pruned.deleted_requests(), 1);
+    assert_eq!(
+        ready
+            .test_connection()
+            .query_row(
+                "SELECT count(*) FROM lifecycle_operation_journal",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or_else(|error| panic!("pruned receipt count: {error}")),
+        0
+    );
+}
+
+#[test]
+fn pending_lifecycle_operation_blocks_terminal_lease_pruning() {
+    let fixture = Fixture::new();
+    let mut ready = fixture.ready();
+    let request = fixture.request();
+    let lease_id = seed_refused(&mut ready, &request);
+    insert_lifecycle_journal(
+        &mut ready,
+        request.client_request_id.as_str(),
+        &lease_id,
+        "PENDING",
+        "2026-08-23T00:00:00Z",
+    );
+
+    let result = ready
+        .prune_retained(&stamp("2026-09-10T10:00:00Z"))
+        .unwrap_or_else(|error| panic!("pending prune: {error:?}"));
+    assert!(!result.changed());
+    assert_eq!(counts(&ready).0, 1);
+    assert_eq!(
+        ready
+            .test_connection()
+            .query_row("SELECT state FROM lifecycle_operation_journal", [], |row| {
+                row.get::<_, String>(0)
+            },)
+            .unwrap_or_else(|error| panic!("pending state: {error}")),
+        "PENDING"
+    );
 }
 
 #[test]

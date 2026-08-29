@@ -5,9 +5,10 @@ use tempfile::TempDir;
 use crate::{
     automation::{
         contracts::{
-            AutomationAuthMode, CallerSubject, ClientRequestId, ExecutionHandle, FencingGeneration,
-            HostIdentity, IdentityLeaseRequest, IsolationClassification, LeaseStatus, PrincipalRef,
-            RefusalCode, UtcTimestamp, WorkerIdentity, WorkspaceRef,
+            AgentRole, AutomationAuthMode, CallerSubject, ClientRequestId, ExecutionHandle,
+            FencingGeneration, HostIdentity, IdentityLeaseRequest, IsolationClassification,
+            LeaseStatus, PrincipalRef, ProfileRef, ProfileUid, RefusalCode, UtcTimestamp,
+            WorkerIdentity, WorkspaceRef,
         },
         lease::{ClockSample, LeaseControl, LeaseDomainError, LeaseResolution, MonotonicMoment},
         policy::test_support::effective_policy,
@@ -15,8 +16,12 @@ use crate::{
             AuthenticatedRequestControl, PersistedAcquireOutcome, RecoveringStore, StoreError,
         },
     },
-    config::{AppPaths, acquire_profile_lock, profile_automation_fence_presence},
-    model::{AutomationConcurrencyMode, SharedStateIsolationRequirement},
+    config::{AppPaths, MetadataStore, acquire_profile_lock, profile_automation_fence_presence},
+    management::{ProfileDraft, add_profile},
+    model::{
+        AutomationConcurrencyMode, CodexAuth, CodexCredentialStore, Name,
+        SharedStateIsolationRequirement,
+    },
 };
 
 use super::test_support::TestAutomationProfile;
@@ -48,6 +53,7 @@ impl Fixture {
             &self.paths,
             &self.profile.installation,
             &stamp("2026-08-22T10:00:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("open: {error:?}"))
         .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -66,6 +72,32 @@ impl Fixture {
         request.work_order_authorization.client_request_id = id;
         self.profile.bind_request(&mut request);
         request
+    }
+
+    pub(super) fn extra_profile(&self, name: &str) -> (ProfileRef, ProfileUid) {
+        let metadata = MetadataStore::new(self.paths.clone());
+        let receipt = add_profile(
+            &metadata,
+            ProfileDraft::Codex {
+                name: Name::parse(name).unwrap_or_else(|error| panic!("profile name: {error}")),
+                auth: CodexAuth::ChatgptOauth,
+                secret_ref: None,
+                account_hint: None,
+                expected_workspace_id: None,
+                credential_store: CodexCredentialStore::File,
+                trusted_runners_only: false,
+                wif: None,
+            },
+        )
+        .unwrap_or_else(|error| panic!("extra profile: {error}"));
+        (
+            receipt
+                .id
+                .to_string()
+                .parse()
+                .unwrap_or_else(|error| panic!("profile ref: {error}")),
+            receipt.profile_uid,
+        )
     }
 }
 
@@ -110,6 +142,32 @@ pub(super) fn resolution(suffix: char, isolation: IsolationClassification) -> Le
         auth_mode: AutomationAuthMode::ChatgptOauth,
         isolation,
     }
+}
+
+fn resolution_with_principal(
+    suffix: char,
+    principal: &str,
+    isolation: IsolationClassification,
+) -> LeaseResolution {
+    let mut resolution = resolution(suffix, isolation);
+    resolution.principal_ref = parsed(principal);
+    resolution
+}
+
+pub(super) fn reviewer_request(
+    fixture: &Fixture,
+    id: &str,
+    profile_ref: ProfileRef,
+    profile_uid: ProfileUid,
+) -> IdentityLeaseRequest {
+    let mut request = fixture.request(id);
+    request.role = AgentRole::PrReviewer;
+    request.work_order_authorization.role = AgentRole::PrReviewer;
+    request.profile_ref = profile_ref.clone();
+    request.profile_uid = profile_uid.clone();
+    request.work_order_authorization.profile_ref = profile_ref;
+    request.work_order_authorization.profile_uid = profile_uid;
+    request
 }
 
 pub(super) fn control<'a>(

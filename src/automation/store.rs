@@ -21,6 +21,8 @@ mod capacity_dimension_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod control_precedence_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod execution_admission;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fence;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod fence_contention_tests;
@@ -34,6 +36,10 @@ mod ids;
 mod legacy_capacity_matrix_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod lifecycle;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod lifecycle_journal;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod lifecycle_projection;
 mod lifecycle_types;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod load;
@@ -41,11 +47,37 @@ mod load;
 mod load_parse;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod migrations;
+mod operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ownership;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_exit_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_heartbeat_tests;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod process_journal;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_journal_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_journal_type_tests;
+mod process_journal_types;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod process_recovery_mutation;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_recovery_mutation_failure_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_recovery_mutation_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_running_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_starting_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod process_stop_tests;
 mod records;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod recovery;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod recovery_adapter;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod recovery_contention_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -61,32 +93,74 @@ mod retention;
 mod retention_failure_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod retention_gate_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod reviewer_separation_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod security;
+mod service_start;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sqlite;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod test_support;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod v4_process_integrity_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod v4_session_integrity_tests;
 
 pub(crate) use records::BeginAcquireResult;
 // Kept available on unsupported targets so the sealed service seam is source-compatible.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use execution_admission::{FixedHarnessAdmission, HeldFixedHarness};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FixedHarnessExecutionStatus {
+    Started,
+    AlreadyJournaled,
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug)]
+pub(crate) struct HeldFixedHarness;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) enum FixedHarnessAdmission {
+    Started(Box<HeldFixedHarness>),
+    AlreadyJournaled,
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unused_imports)]
+pub(crate) use lifecycle_journal::{
+    LifecycleOperation, LifecycleOperationAdmission, LifecycleOperationBinding,
+    LifecycleOperationReceipt, LifecycleOperationReservation,
+};
+pub(crate) use lifecycle_types::LeaseInspection;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports)]
 pub(crate) use lifecycle_types::{
-    AuthenticatedRequestControl, CapacityReleaseResult, CommittedMutation, PruneResult,
+    AuthenticatedLifecycleContext, AuthenticatedRequestControl, CapacityReleaseResult,
+    CommittedMutation, PruneResult,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use operator::OperatorLeaseDiagnostics;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) use operator::OperatorLeaseDiagnostics;
+#[allow(unused_imports)]
+pub(crate) use process_journal_types::{ExecutionRequestId, ProtocolVersion};
 #[allow(unused_imports)]
 pub(crate) use records::PersistedAcquireOutcome;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unused_imports)]
+pub(crate) use recovery_adapter::ProcessRecoveryAction;
 #[allow(unused_imports)]
 pub(crate) use recovery_types::{
     RecoveryCursor, RecoveryMutationResult, RecoveryPage, RecoveryPageRequest,
 };
+pub(crate) use service_start::ServiceStartEvidence;
 use thiserror::Error;
 
 use crate::automation::contracts::{
     AutomationError, AutomationErrorCode, AutomationErrorSchema, AutomationOperation,
-    ClientRequestId, LeaseId,
+    ClientRequestId, LeaseId, RefusalCode, UtcTimestamp,
 };
 
 /// Redacted, stable failure categories for the automation store boundary.
@@ -126,6 +200,65 @@ pub(crate) enum StoreError {
     LeaseNotFound,
     #[error("the persisted lease changed concurrently")]
     ConcurrentMutation,
+    #[error("the automation service boot identity is invalid")]
+    InvalidBootIdentity,
+}
+
+/// Capability-free state that the authenticated service-health projection may
+/// safely report without exposing store rows, handles, or authority material.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadyStoreHealth {
+    pub(crate) store_available: bool,
+    pub(crate) recovery_complete: bool,
+}
+
+impl ReadyStore {
+    /// Refuse a requested lease through the sealed store boundary without
+    /// exposing the store's capacity-refusal guard to service composition.
+    /// Capacity is intentionally excluded: it must be recounted atomically by
+    /// `activate_requested`, never supplied as an external refusal.
+    pub(crate) fn refuse_requested_with_code(
+        &mut self,
+        control: &AuthenticatedRequestControl<'_>,
+        refusal: RefusalCode,
+        now: &UtcTimestamp,
+    ) -> Result<CommittedMutation<()>, StoreError> {
+        let refusal = lifecycle_types::NonCapacityRefusal::from_evaluation(refusal)
+            .ok_or(StoreError::InvalidRequest)?;
+        self.refuse_requested(control, refusal, now)
+    }
+
+    /// Store-owned activation entry point for the authenticated service
+    /// composition.  The underlying mutation remains sealed inside `store`.
+    pub(crate) fn activate_requested_with_policy(
+        &mut self,
+        control: &AuthenticatedRequestControl<'_>,
+        policy: &crate::automation::policy::EffectivePolicy,
+        resolution: crate::automation::lease::LeaseResolution,
+        now: &crate::automation::lease::ClockSample,
+    ) -> Result<CommittedMutation<()>, StoreError> {
+        let mutation = self.activate_requested(control, policy, resolution, now)?;
+        if matches!(
+            mutation.domain_result(),
+            Err(crate::automation::lease::LeaseDomainError::PolicyBindingMismatch)
+        ) {
+            let row_version = mutation
+                .committed_row_version()
+                .ok_or(StoreError::IntegrityCheckFailed)?;
+            let current = AuthenticatedRequestControl::new(
+                control.lease_id(),
+                row_version,
+                control.caller_subject(),
+                control.host_identity(),
+            );
+            return self.refuse_requested_with_code(
+                &current,
+                RefusalCode::ProfileNotReady,
+                now.wall(),
+            );
+        }
+        Ok(mutation)
+    }
 }
 
 impl StoreError {
@@ -149,6 +282,19 @@ impl StoreError {
         automation_error(
             self,
             AutomationOperation::LeaseRenew,
+            client_request_id,
+            Some(lease_id),
+        )
+    }
+
+    pub(crate) fn inspect_automation_error(
+        self,
+        client_request_id: Option<ClientRequestId>,
+        lease_id: &LeaseId,
+    ) -> AutomationError {
+        automation_error(
+            self,
+            AutomationOperation::LeaseInspect,
             client_request_id,
             Some(lease_id),
         )
@@ -197,6 +343,9 @@ fn automation_error(
         }
         StoreError::UnsupportedSchema => AutomationErrorCode::UnsupportedSchema,
         StoreError::InvalidRequest => AutomationErrorCode::InvalidRequest,
+        StoreError::LeaseNotFound if operation == AutomationOperation::LeaseInspect => {
+            AutomationErrorCode::LeaseNotFound
+        }
         StoreError::LeaseNotFound => AutomationErrorCode::CallerUnauthorized,
         StoreError::IdempotencyConflict if operation == AutomationOperation::LeaseAcquire => {
             AutomationErrorCode::IdempotencyConflict
@@ -219,7 +368,8 @@ fn automation_error(
         | StoreError::EntropyUnavailable
         | StoreError::IdentifierCollision
         | StoreError::IdempotencyConflict
-        | StoreError::InvalidTransition => AutomationErrorCode::InternalError,
+        | StoreError::InvalidTransition
+        | StoreError::InvalidBootIdentity => AutomationErrorCode::InternalError,
     };
     let mut projected = AutomationError {
         schema: AutomationErrorSchema,
@@ -247,9 +397,13 @@ mod audit_recovery_tests;
 #[cfg(test)]
 mod error_projection_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod lifecycle_binding_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod lifecycle_failure_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod lifecycle_mutation_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod lifecycle_projection_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod load_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -265,6 +419,8 @@ mod retention_rule_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod retention_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod retention_v4_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod security_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod semantic_refusal_tests;
@@ -272,3 +428,9 @@ mod semantic_refusal_tests;
 mod service_error_tests;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod v4_migration_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod v4_process_recovery_proof_negative_tests;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod v4_process_recovery_proof_tests;

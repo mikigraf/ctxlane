@@ -273,6 +273,8 @@ impl StoreCore {
                             WHERE lease_id = leases.lease_id AND state <> 'RELEASED')
                         OR EXISTS(SELECT 1 FROM lease_processes
                             WHERE lease_id = leases.lease_id AND state <> 'EXITED')
+                        OR EXISTS(SELECT 1 FROM lease_sessions
+                            WHERE lease_id = leases.lease_id AND state <> 'CLOSED')
                  FROM leases WHERE lease_id = ?1 AND profile_uid = ?2",
                 rusqlite::params![lease_id.as_str(), profile_uid.as_str()],
                 |row| row.get(0),
@@ -482,6 +484,8 @@ impl StoreCore {
                         WHERE lease_id = leases.lease_id AND state <> 'RELEASED')
                     OR EXISTS(SELECT 1 FROM lease_processes
                         WHERE lease_id = leases.lease_id AND state <> 'EXITED')
+                    OR EXISTS(SELECT 1 FROM lease_sessions
+                        WHERE lease_id = leases.lease_id AND state <> 'CLOSED')
                     OR (execution_handle IS NOT NULL
                         AND (recovery_state <> 'NONE' OR quarantined = 1)))",
             )

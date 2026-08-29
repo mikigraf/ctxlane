@@ -165,6 +165,7 @@ fn schema_valid_corrupt_global_audits_block_prune_and_readiness_without_mutation
                 &fixture.paths,
                 &fixture.profile.installation,
                 &stamp("2026-09-10T10:00:01Z"),
+                super::ServiceStartEvidence::test_fixture(),
             ),
             Err(StoreError::IntegrityCheckFailed)
         ));

@@ -14,8 +14,11 @@ use crate::{
     Error, Result, activation,
     binary::is_in_current_repository,
     cli::{
-        Cli, Command, ContextCommand, CredentialCommand, InitArgs, LoginArgs, MigrateCommand,
-        ProfileAddArgs, ProfileCommand,
+        AutomationCommand, AutomationDoctorArgs, AutomationStatusArgs, Cli, Command,
+        ContextCommand, CredentialCommand, ExecArgs, InitArgs, LeasesCommand, LeasesInspectArgs,
+        LeasesListArgs, LeasesRevokeArgs, LoginArgs, McpCommand, McpServeArgs, MigrateCommand,
+        ProfileAddArgs, ProfileAutomationCommand, ProfileAutomationDisableArgs,
+        ProfileAutomationEnableArgs, ProfileCommand, ServiceArgs, WorkloadIdentityMode,
     },
     config::{
         AppPaths, MetadataStore, acquire_ordered_profile_locks, ensure_profile_automation_unfenced,
@@ -47,6 +50,15 @@ use crate::{
     },
     shell, tui,
 };
+
+#[cfg(target_os = "linux")]
+use crate::automation::service::{
+    ServiceLifecycleStatus, request_execution_admission, request_service_stop, service_status,
+    start_service,
+};
+
+#[cfg(target_os = "linux")]
+use crate::cli::ServiceCommand;
 
 pub fn execute(cli: Cli, paths: &AppPaths) -> Result<i32> {
     let store = MetadataStore::new(paths.clone());
@@ -143,6 +155,7 @@ pub fn execute(cli: Cli, paths: &AppPaths) -> Result<i32> {
                 contextualize_run_credential_error(error, &resolved.id, &resolved.profile)
             })
         }
+        Some(Command::Exec(args)) => execute_exec(paths, &args),
         Some(Command::Status(args)) => execute_status(
             &store,
             paths,
@@ -220,6 +233,15 @@ pub fn execute(cli: Cli, paths: &AppPaths) -> Result<i32> {
                 execute_credential_check(&store, paths, profile.as_ref(), all, cli.non_interactive)
             }
         },
+        Some(Command::Automation(args)) => match args.command {
+            AutomationCommand::Status(status) => execute_automation_status(paths, &status),
+            AutomationCommand::Doctor(doctor) => execute_automation_doctor(&store, paths, &doctor),
+        },
+        Some(Command::Leases(args)) => execute_leases(&store, paths, args.command),
+        Some(Command::Mcp(args)) => match args.command {
+            McpCommand::Serve(serve_args) => execute_mcp_stdio(cli.root.as_deref(), &serve_args),
+        },
+        Some(Command::Service(args)) => execute_service(paths, &args),
         Some(Command::Env(args)) => {
             let (config, state) = store.load_metadata()?;
             let cwd = current_directory()?;
@@ -278,6 +300,516 @@ pub fn execute(cli: Cli, paths: &AppPaths) -> Result<i32> {
     }
 }
 
+fn execute_mcp_stdio(explicit_root: Option<&Path>, args: &McpServeArgs) -> Result<i32> {
+    if !args.stdio {
+        return Err(Error::InvalidInput(
+            "MCP serving requires the explicit `--stdio` transport".to_owned(),
+        ));
+    }
+    crate::automation::mcp_stdio::run_mcp_stdio(explicit_root)
+}
+
+#[allow(clippy::needless_return)]
+fn execute_exec(paths: &AppPaths, args: &ExecArgs) -> Result<i32> {
+    if args.generation == 0 {
+        return Err(Error::InvalidInput(
+            "--generation must be a non-zero service-clock generation".to_owned(),
+        ));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (paths, args);
+        return Err(Error::PolicyRefused(
+            "authenticated local automation service is unsupported on this platform".to_owned(),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let response = request_execution_admission(
+            paths,
+            &args.lease,
+            args.generation,
+            &args.approved_harness_args,
+        )
+        .map_err(|_| {
+            Error::PolicyRefused("authenticated local automation service is unavailable".to_owned())
+        })?;
+        let wire: serde_json::Value = serde_json::from_slice(&response).map_err(|_| {
+            Error::PolicyRefused(
+                "execution admission returned an invalid service response".to_owned(),
+            )
+        })?;
+        if wire.get("schema").and_then(serde_json::Value::as_str)
+            == Some("ctxlane.execution-result/v1")
+        {
+            let status = wire
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    Error::PolicyRefused(
+                        "execution admission returned an invalid service response".to_owned(),
+                    )
+                })?;
+            let harness = wire
+                .get("harness")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    Error::PolicyRefused(
+                        "execution admission returned an invalid service response".to_owned(),
+                    )
+                })?;
+            println!("execution: {status}; harness: {harness}");
+            return Ok(0);
+        }
+        let error: crate::automation::contracts::AutomationError = serde_json::from_value(wire)
+            .map_err(|_| {
+                Error::PolicyRefused(
+                    "execution admission returned an invalid service response".to_owned(),
+                )
+            })?;
+        Err(Error::PolicyRefused(format!(
+            "execution admission refused: {:?}",
+            error.code
+        )))
+    }
+}
+
+fn execute_automation_status(paths: &AppPaths, args: &AutomationStatusArgs) -> Result<i32> {
+    // This command is intentionally diagnostic-only. In particular, it does
+    // not call `ensure_layout`, open the authority file, open SQLite, inspect
+    // sockets, or construct an automation service. Standalone ctxlane remains
+    // completely independent from the automation boundary.
+    let authority_config_present =
+        fs::symlink_metadata(paths.config_dir.join("automation-authority.toml")).is_ok();
+    let lease_store_present = fs::symlink_metadata(paths.automation_lease_store()).is_ok();
+
+    if args.json {
+        let output = serde_json::json!({
+            "standalone": true,
+            "production_qualified": false,
+            "authority_config_present": authority_config_present,
+            "lease_store_present": lease_store_present,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|_| {
+                Error::InvalidConfig("failed to serialize automation status".to_owned())
+            })?
+        );
+    } else {
+        println!("standalone: true");
+        println!("production-qualified: false");
+        println!(
+            "authority-config: {}",
+            if authority_config_present {
+                "present"
+            } else {
+                "absent"
+            }
+        );
+        println!(
+            "lease-store: {}",
+            if lease_store_present {
+                "present"
+            } else {
+                "absent"
+            }
+        );
+    }
+    Ok(0)
+}
+
+fn execute_automation_doctor(
+    store: &MetadataStore,
+    paths: &AppPaths,
+    args: &AutomationDoctorArgs,
+) -> Result<i32> {
+    // This is deliberately diagnostic-only. It reads authoritative metadata
+    // and validates the existing lease store when present, but never creates
+    // layout, starts the service, probes a provider, or changes a lease.
+    let config = store.load_config_for_diagnostics()?;
+    let selected = args
+        .profile
+        .as_ref()
+        .map(|profile| config.profiles.get(profile).map(|value| (profile, value)));
+    if args.profile.is_some() && selected.as_ref().and_then(|value| *value).is_none() {
+        return Err(Error::InvalidInput(
+            "requested automation profile was not found".to_owned(),
+        ));
+    }
+    let profiles = selected
+        .into_iter()
+        .flatten()
+        .map(|(profile, value)| (profile.to_string(), value.automation().clone()))
+        .collect::<Vec<_>>();
+    let all_profiles = if args.profile.is_none() {
+        config
+            .profiles
+            .iter()
+            .map(|(profile, value)| (profile.to_string(), value.automation().clone()))
+            .collect::<Vec<_>>()
+    } else {
+        profiles.clone()
+    };
+    let enabled = all_profiles
+        .iter()
+        .filter(|(_, policy)| policy.eligible)
+        .count();
+    let lease_store =
+        crate::automation::store::OperatorLeaseDiagnostics::open(paths, &config.installation_uid)
+            .map_err(lease_diagnostic_error)?;
+    let lease_count = lease_store
+        .map(|mut diagnostics| {
+            diagnostics
+                .list(false)
+                .map(|leases| leases.len())
+                .map_err(lease_diagnostic_error)
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let report = serde_json::json!({
+        "schema": "ctxlane.automation-doctor/v1",
+        "production_qualified": false,
+        "service": {
+            "platform_supported": cfg!(target_os = "linux"),
+            "authority_config_present": paths.config_dir.join("automation-authority.toml").exists(),
+            "lease_store_present": paths.automation_lease_store().exists(),
+            "lease_count": lease_count,
+        },
+        "profiles": {
+            "total": all_profiles.len(),
+            "eligible": enabled,
+            "disabled": all_profiles.len().saturating_sub(enabled),
+            "selected": profiles.into_iter().map(|(profile, policy)| serde_json::json!({
+                "profile": profile,
+                "eligible": policy.eligible,
+                "environment_count": policy.environments.len(),
+                "role_count": policy.roles.len(),
+                "caller_subject_count": policy.caller_subjects.len(),
+                "requires_workload_identity": policy.require_workload_identity,
+                "authentication_exception_acknowledged": policy.authentication_exception_acknowledged,
+                "isolation_exception_acknowledged": policy.isolation_exception_acknowledged,
+            })).collect::<Vec<_>>(),
+        },
+        "runtime": {
+            "provider_identity_verified": false,
+            "harness_trusted": false,
+            "credential_isolation": "unproven",
+            "execution_ready": false,
+        },
+    });
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|_| Error::InvalidConfig(
+                "failed to serialize automation doctor".to_owned()
+            ))?
+        );
+    } else {
+        println!("automation production-qualified: no");
+        println!("service platform supported: {}", cfg!(target_os = "linux"));
+        println!(
+            "configured profiles: {} ({} eligible)",
+            all_profiles.len(),
+            enabled
+        );
+        println!("durable leases observed: {lease_count}");
+        println!("provider identity verified: no");
+        println!("trusted harness: no");
+        println!("credential isolation: unproven");
+        println!("execution ready: no");
+    }
+    Ok(0)
+}
+
+fn execute_leases(store: &MetadataStore, paths: &AppPaths, command: LeasesCommand) -> Result<i32> {
+    match command {
+        LeasesCommand::List(args) => execute_leases_list(store, paths, &args),
+        LeasesCommand::Inspect(args) => execute_leases_inspect(store, paths, &args),
+        LeasesCommand::Revoke(args) => execute_leases_revoke(&args),
+    }
+}
+
+fn execute_leases_list(
+    store: &MetadataStore,
+    paths: &AppPaths,
+    args: &LeasesListArgs,
+) -> Result<i32> {
+    let config = store.load_config()?;
+    let mut diagnostics = if let Some(mut diagnostics) =
+        crate::automation::store::OperatorLeaseDiagnostics::open(paths, &config.installation_uid)
+            .map_err(lease_diagnostic_error)?
+    {
+        diagnostics
+            .list(args.active)
+            .map_err(lease_diagnostic_error)?
+    } else {
+        Vec::new()
+    };
+    if args.json {
+        let leases = diagnostics
+            .drain(..)
+            .map(|lease| lease_result_json(&lease))
+            .collect::<Result<Vec<_>>>()?;
+        let output = serde_json::json!({
+            "schema": "ctxlane.lease-list/v1",
+            "leases": leases,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|_| {
+                Error::InvalidConfig("failed to serialize lease list".to_owned())
+            })?
+        );
+    } else if diagnostics.is_empty() {
+        println!("No leases found.");
+    } else {
+        for lease in diagnostics {
+            print_lease_summary(&lease);
+        }
+    }
+    Ok(0)
+}
+
+fn execute_leases_inspect(
+    store: &MetadataStore,
+    paths: &AppPaths,
+    args: &LeasesInspectArgs,
+) -> Result<i32> {
+    let config = store.load_config()?;
+    let Some(mut diagnostics) =
+        crate::automation::store::OperatorLeaseDiagnostics::open(paths, &config.installation_uid)
+            .map_err(lease_diagnostic_error)?
+    else {
+        return Err(Error::InvalidInput(format!(
+            "lease `{}` was not found",
+            args.lease_id
+        )));
+    };
+    let lease = diagnostics
+        .inspect(&args.lease_id)
+        .map_err(|error| match error {
+            crate::automation::store::StoreError::LeaseNotFound => {
+                Error::InvalidInput(format!("lease `{}` was not found", args.lease_id))
+            }
+            other => lease_diagnostic_error(other),
+        })?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&lease_result_json(&lease)?).map_err(|_| {
+                Error::InvalidConfig("failed to serialize lease inspection".to_owned())
+            })?
+        );
+    } else {
+        print_lease_details(&lease);
+    }
+    Ok(0)
+}
+
+fn execute_leases_revoke(args: &LeasesRevokeArgs) -> Result<i32> {
+    if args.reason.trim().is_empty() {
+        return Err(Error::InvalidInput(
+            "--reason must contain a non-empty operator reason".to_owned(),
+        ));
+    }
+    // The existing revoke writer requires an authenticated service caller and
+    // current lifecycle binding. A standalone CLI must not synthesize either.
+    Err(Error::PolicyRefused(
+        "operator lease revocation requires the authenticated automation service; no mutation was attempted"
+            .to_owned(),
+    ))
+}
+
+fn lease_result_json(
+    lease: &crate::automation::store::LeaseInspection,
+) -> Result<serde_json::Value> {
+    serde_json::to_value(crate::automation::mcp::LeaseResult::from_inspection(lease))
+        .map_err(|_| Error::InvalidConfig("failed to serialize lease projection".to_owned()))
+}
+
+fn print_lease_summary(lease: &crate::automation::store::LeaseInspection) {
+    println!(
+        "{}\t{}\t{}\t{}\t{}\t{}",
+        lease.lease_id,
+        lease_status_label(lease.status),
+        lease.profile_ref,
+        lease_role_label(lease.role),
+        lease.environment.as_str(),
+        lease.caller_subject.as_str()
+    );
+}
+
+fn print_lease_details(lease: &crate::automation::store::LeaseInspection) {
+    println!("  lease:          {}", lease.lease_id);
+    println!("  status:         {}", lease_status_label(lease.status));
+    println!("  profile:        {}", lease.profile_ref);
+    println!("  provider:       {}", lease.provider);
+    println!("  role:            {}", lease_role_label(lease.role));
+    println!("  environment:    {}", lease.environment.as_str());
+    println!("  caller:          {}", lease.caller_subject.as_str());
+    println!("  host:            {}", lease.host_identity.as_str());
+    println!("  issued-at:       {}", lease.issued_at);
+    if let Some(expires_at) = &lease.expires_at {
+        println!("  expires-at:      {expires_at}");
+    }
+    if let Some(reason) = lease.reason_code {
+        println!("  reason:          {}", lease_reason_label(reason));
+    }
+}
+
+fn lease_diagnostic_error(error: crate::automation::store::StoreError) -> Error {
+    Error::PolicyRefused(format!("lease diagnostics unavailable: {error}"))
+}
+
+fn lease_status_label(status: crate::automation::contracts::LeaseStatus) -> &'static str {
+    match status {
+        crate::automation::contracts::LeaseStatus::Requested => "requested",
+        crate::automation::contracts::LeaseStatus::Active => "active",
+        crate::automation::contracts::LeaseStatus::Renewing => "renewing",
+        crate::automation::contracts::LeaseStatus::Closed => "closed",
+        crate::automation::contracts::LeaseStatus::Revoked => "revoked",
+        crate::automation::contracts::LeaseStatus::Expired => "expired",
+        crate::automation::contracts::LeaseStatus::Refused => "refused",
+        crate::automation::contracts::LeaseStatus::Error => "error",
+    }
+}
+
+fn lease_role_label(role: crate::automation::contracts::AgentRole) -> &'static str {
+    match role {
+        crate::automation::contracts::AgentRole::Implementer => "implementer",
+        crate::automation::contracts::AgentRole::LocalReviewer => "local-reviewer",
+        crate::automation::contracts::AgentRole::PrReviewer => "pr-reviewer",
+    }
+}
+
+fn lease_reason_label(reason: crate::automation::contracts::LeaseReasonCode) -> &'static str {
+    match reason {
+        crate::automation::contracts::LeaseReasonCode::Completed => "completed",
+        crate::automation::contracts::LeaseReasonCode::WorkerFailed => "worker-failed",
+        crate::automation::contracts::LeaseReasonCode::OperatorRevoked => "operator-revoked",
+        crate::automation::contracts::LeaseReasonCode::PolicyRevoked => "policy-revoked",
+        crate::automation::contracts::LeaseReasonCode::PrincipalMismatch => "principal-mismatch",
+        crate::automation::contracts::LeaseReasonCode::LeaseExpired => "lease-expired",
+        crate::automation::contracts::LeaseReasonCode::MaximumLifetimeReached => {
+            "maximum-lifetime-reached"
+        }
+        crate::automation::contracts::LeaseReasonCode::HeartbeatLost => "heartbeat-lost",
+        crate::automation::contracts::LeaseReasonCode::ProcessUnverifiable => {
+            "process-unverifiable"
+        }
+        crate::automation::contracts::LeaseReasonCode::GenerationSuperseded => {
+            "generation-superseded"
+        }
+        crate::automation::contracts::LeaseReasonCode::RenewalAcknowledgementFailed => {
+            "renewal-acknowledgement-failed"
+        }
+        crate::automation::contracts::LeaseReasonCode::ServiceRecovery => "service-recovery",
+        crate::automation::contracts::LeaseReasonCode::InternalError => "internal-error",
+    }
+}
+
+fn execute_service(paths: &AppPaths, args: &ServiceArgs) -> Result<i32> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (paths, args);
+        Err(Error::PolicyRefused(
+            "automation service is not supported on this platform".to_owned(),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let store = MetadataStore::new(paths.clone());
+        match &args.command {
+            ServiceCommand::Start(start_args) => {
+                let config = store.load_config()?;
+                start_service(paths, &config.installation_uid, start_args.once)
+                    .map_err(|_| Error::PolicyRefused("service startup failed".to_owned()))?;
+                println!("Automation service started.");
+                Ok(0)
+            }
+            ServiceCommand::Status(status_args) => {
+                let status = service_status(paths)
+                    .map_err(|_| Error::PolicyRefused("service status unavailable".to_owned()))?;
+                render_service_status(&status, status_args.json)?;
+                Ok(0)
+            }
+            ServiceCommand::Stop => {
+                let status = request_service_stop(paths)
+                    .map_err(|_| Error::PolicyRefused("service stop request failed".to_owned()))?;
+                render_service_stop_response(&status)?;
+                Ok(0)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn render_service_status(status: &ServiceLifecycleStatus, json: bool) -> Result<()> {
+    if json {
+        let state_str = match status {
+            ServiceLifecycleStatus::Stopped => "stopped",
+            ServiceLifecycleStatus::Running => "running",
+            ServiceLifecycleStatus::Unsupported => "unsupported",
+            ServiceLifecycleStatus::Unsafe => "unsafe",
+        };
+        let output = serde_json::json!({
+            "supported": true,
+            "state": state_str,
+            // A running listener is control-plane admission only. Provider
+            // execution remains unqualified until a real trusted harness is
+            // qualified and wired to the service.
+            "listener_qualified": matches!(status, ServiceLifecycleStatus::Running),
+            "qualified": false,
+            "execution_ready": false,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|_| {
+                Error::InvalidConfig("failed to serialize service status".to_owned())
+            })?
+        );
+    } else {
+        let state_str = match status {
+            ServiceLifecycleStatus::Stopped => "stopped",
+            ServiceLifecycleStatus::Running => "running",
+            ServiceLifecycleStatus::Unsupported => "unsupported",
+            ServiceLifecycleStatus::Unsafe => "unsafe",
+        };
+        println!("supported: true");
+        println!("state: {state_str}");
+        println!(
+            "listener-qualified: {}",
+            if matches!(status, ServiceLifecycleStatus::Running) {
+                "true"
+            } else {
+                "false"
+            }
+        );
+        println!("qualified: false");
+        println!("execution-ready: false");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn render_service_stop_response(status: &ServiceLifecycleStatus) -> Result<()> {
+    match status {
+        ServiceLifecycleStatus::Stopped => println!("Service is stopped."),
+        ServiceLifecycleStatus::Running => println!("Service stop request acknowledged."),
+        ServiceLifecycleStatus::Unsupported => {
+            println!("Service does not support this operation.")
+        }
+        ServiceLifecycleStatus::Unsafe => {
+            println!("Service state is unsafe.")
+        }
+    }
+    Ok(())
+}
+
 fn contextualize_run_credential_error(
     error: Error,
     profile_id: &ProfileId,
@@ -305,9 +837,15 @@ fn contextualize_run_credential_error(
 ///
 /// The caller must retain the returned guard through ordinary command completion.
 /// Migration commands acquire their own exclusive operation lock and therefore
-/// bypass this shared startup guard.
+/// bypass this shared startup guard. Non-Linux service commands bypass the guard
+/// entirely without any filesystem probes.
 pub fn guard_startup(cli: &Cli, target: &AppPaths) -> Result<Option<MigrationStartupGuard>> {
     if matches!(cli.command.as_ref(), Some(Command::Migrate(_))) {
+        return Ok(None);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if matches!(cli.command.as_ref(), Some(Command::Service(_))) {
         return Ok(None);
     }
 
@@ -742,6 +1280,14 @@ fn execute_profile(
             println!("Added profile {}.", receipt.id);
             Ok(0)
         }
+        ProfileCommand::Automation(args) => match args.command {
+            ProfileAutomationCommand::Enable(enable) => {
+                execute_profile_automation_enable(store, enable)
+            }
+            ProfileAutomationCommand::Disable(disable) => {
+                execute_profile_automation_disable(store, &disable)
+            }
+        },
         ProfileCommand::List => {
             let config = store.load_config()?;
             if config.profiles.is_empty() {
@@ -757,13 +1303,19 @@ fn execute_profile(
             }
             Ok(0)
         }
-        ProfileCommand::Show { profile } => {
+        ProfileCommand::Show {
+            profile,
+            automation,
+        } => {
             let config = store.load_config()?;
             let value = config
                 .profiles
                 .get(&profile)
                 .ok_or_else(|| profile_not_found(&config, &profile))?;
             print_profile(&profile, value, true, None);
+            if automation {
+                print_automation_profile_policy(&profile, value);
+            }
             Ok(0)
         }
         ProfileCommand::Remove {
@@ -819,6 +1371,87 @@ fn execute_profile(
             Ok(0)
         }
     }
+}
+
+fn execute_profile_automation_enable(
+    store: &MetadataStore,
+    args: ProfileAutomationEnableArgs,
+) -> Result<i32> {
+    require_initialized(store)?;
+    let config = store.load_config()?;
+    let expected = config
+        .profiles
+        .get(&args.profile)
+        .cloned()
+        .ok_or_else(|| profile_not_found(&config, &args.profile))?;
+    let mut policy = expected.automation().clone();
+    policy.eligible = true;
+    if let Some(values) = args.environments {
+        policy.environments = values.into_iter().collect();
+    }
+    if let Some(values) = args.roles {
+        policy.roles = values.into_iter().collect();
+    }
+    if let Some(values) = args.caller_subjects {
+        policy.caller_subjects = values.into_iter().collect();
+    }
+    if let Some(value) = args.lease_ttl_seconds {
+        policy.lease_ttl_seconds = value;
+    }
+    if let Some(value) = args.max_session_seconds {
+        policy.max_session_seconds = value;
+    }
+    if let Some(value) = args.max_concurrent_leases {
+        policy.max_concurrent_leases = value;
+    }
+    if let Some(value) = args.concurrency_mode {
+        policy.concurrency_mode = value;
+    }
+    if let Some(value) = args.shared_state_isolation_requirement {
+        policy.shared_state_isolation_requirement = Some(value);
+    }
+    if let Some(value) = args.workload_identity {
+        policy.require_workload_identity = matches!(value, WorkloadIdentityMode::Required);
+    }
+    if args.require_workload_identity {
+        policy.require_workload_identity = true;
+    }
+    if args.no_require_workload_identity {
+        policy.require_workload_identity = false;
+    }
+    if args.acknowledge_authentication_exception {
+        policy.authentication_exception_acknowledged = true;
+    }
+    if args.acknowledge_isolation_exception {
+        policy.isolation_exception_acknowledged = true;
+    }
+    let environment_count = policy.environments.len();
+    let role_count = policy.roles.len();
+    let caller_subject_count = policy.caller_subjects.len();
+    let receipt = management::edit_profile_automation(store, &args.profile, &expected, policy)?;
+    println!(
+        "Enabled automation policy for {} ({} environment(s), {} role(s), {} caller subject(s)).",
+        receipt.id, environment_count, role_count, caller_subject_count
+    );
+    Ok(0)
+}
+
+fn execute_profile_automation_disable(
+    store: &MetadataStore,
+    args: &ProfileAutomationDisableArgs,
+) -> Result<i32> {
+    require_initialized(store)?;
+    let config = store.load_config()?;
+    let expected = config
+        .profiles
+        .get(&args.profile)
+        .cloned()
+        .ok_or_else(|| profile_not_found(&config, &args.profile))?;
+    let mut policy = expected.automation().clone();
+    policy.eligible = false;
+    let receipt = management::edit_profile_automation(store, &args.profile, &expected, policy)?;
+    println!("Disabled automation policy for {}.", receipt.id);
+    Ok(0)
 }
 
 fn execute_context(store: &MetadataStore, command: ContextCommand) -> Result<i32> {
@@ -1538,6 +2171,7 @@ fn profile_draft_from_args(args: &ProfileAddArgs) -> Result<ProfileDraft> {
                         "--workload-label",
                     )?,
                     workload_identity_context,
+                    trust: None,
                     minimum_codex_version: required_option(
                         args.minimum_codex_version.as_ref(),
                         "--minimum-codex-version",
@@ -1785,6 +2419,50 @@ fn print_profile(
             "  warning:        setup-token mode has no Remote Control, claude.ai connectors, or --bare support"
         );
     }
+}
+
+fn print_automation_profile_policy(profile_id: &ProfileId, profile: &Profile) {
+    let view = profile.automation_view(profile_id);
+    println!(
+        "  automation:     {}",
+        if view.eligible {
+            "eligible"
+        } else {
+            "disabled"
+        }
+    );
+    println!("  automation uid: {}", view.profile_uid);
+    println!("  environments:   {}", view.environment_count);
+    println!("  roles:           {:?}", view.roles);
+    println!("  callers:         {}", view.caller_subject_count);
+    println!("  lease ttl:       {} seconds", view.lease_ttl_seconds);
+    println!("  max session:     {} seconds", view.max_session_seconds);
+    println!("  max concurrent:  {}", view.max_concurrent_leases);
+    println!("  concurrency:     {:?}", view.concurrency_mode);
+    println!(
+        "  workload identity: {}",
+        if view.require_workload_identity {
+            "required"
+        } else {
+            "optional"
+        }
+    );
+    println!(
+        "  auth exception:  {}",
+        if view.authentication_exception_acknowledged {
+            "acknowledged"
+        } else {
+            "not acknowledged"
+        }
+    );
+    println!(
+        "  isolation exception: {}",
+        if view.isolation_exception_acknowledged {
+            "acknowledged"
+        } else {
+            "not acknowledged"
+        }
+    );
 }
 
 fn run_identity_hint(profile: &Profile) -> String {
@@ -2275,5 +2953,29 @@ mod startup_guard_tests {
         ]);
         guard_startup(&recovery, &target)
             .unwrap_or_else(|error| panic!("recovery must bypass startup guard: {error}"));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn non_linux_service_commands_bypass_startup_guard_without_root_creation() {
+        let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
+        let absent_root = temporary.path().join("nonexistent");
+        let paths = AppPaths::for_root(&absent_root);
+
+        assert!(!absent_root.exists(), "root should not exist before test");
+
+        for cmd_args in &[
+            &["ctxlane", "service", "start"][..],
+            &["ctxlane", "service", "status"][..],
+            &["ctxlane", "service", "stop"][..],
+        ] {
+            let command = cli(cmd_args);
+            guard_startup(&command, &paths)
+                .unwrap_or_else(|error| panic!("service command must bypass guard: {error}"));
+            assert!(
+                !absent_root.exists(),
+                "guard_startup must not create root for non-Linux service commands"
+            );
+        }
     }
 }

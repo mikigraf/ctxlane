@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/mikigraf/ctxlane/main/schemas/ctxlane.service-metrics.v1.schema.json",
+  "title": "ctxlane body-free service metrics v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "acquisition_attempts",
+    "acquisition_successes",
+    "acquisition_refusals",
+    "acquisition_failures",
+    "acquisition_rate_limited",
+    "acquisition_latency_micros_total",
+    "acquisition_latency_samples",
+    "readiness_probes",
+    "readiness_ready",
+    "readiness_not_ready",
+    "readiness_failures",
+    "readiness_rate_limited",
+    "readiness_latency_micros_total",
+    "readiness_latency_samples",
+    "principal_mismatches",
+    "authentication_failures",
+    "authentication_rate_limited"
+  ],
+  "properties": {
+    "schema": { "const": "ctxlane.service-metrics/v1" },
+    "acquisition_attempts": { "$ref": "#/$defs/counter" },
+    "acquisition_successes": { "$ref": "#/$defs/counter" },
+    "acquisition_refusals": { "$ref": "#/$defs/counter" },
+    "acquisition_failures": { "$ref": "#/$defs/counter" },
+    "acquisition_rate_limited": { "$ref": "#/$defs/counter" },
+    "acquisition_latency_micros_total": { "$ref": "#/$defs/counter" },
+    "acquisition_latency_samples": { "$ref": "#/$defs/counter" },
+    "readiness_probes": { "$ref": "#/$defs/counter" },
+    "readiness_ready": { "$ref": "#/$defs/counter" },
+    "readiness_not_ready": { "$ref": "#/$defs/counter" },
+    "readiness_failures": { "$ref": "#/$defs/counter" },
+    "readiness_rate_limited": { "$ref": "#/$defs/counter" },
+    "readiness_latency_micros_total": { "$ref": "#/$defs/counter" },
+    "readiness_latency_samples": { "$ref": "#/$defs/counter" },
+    "principal_mismatches": { "$ref": "#/$defs/counter" },
+    "authentication_failures": { "$ref": "#/$defs/counter" },
+    "authentication_rate_limited": { "$ref": "#/$defs/counter" }
+  },
+  "$defs": {
+    "counter": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    }
+  }
+}

@@ -35,10 +35,31 @@ EXAMPLE_SCHEMAS = {
     "identity-lease-request.v1.json": "ctxlane.identity-lease-request.v1.schema.json",
     "identity-lease-active.v1.json": "ctxlane.identity-lease.v1.schema.json",
     "identity-lease-refused.v1.json": "ctxlane.identity-lease.v1.schema.json",
+    "lease-view-active.v1.json": "ctxlane.lease-view.v1.schema.json",
+    "lease-view-per-lease-isolated.v1.json": "ctxlane.lease-view.v1.schema.json",
+    "lease-view-refused.v1.json": "ctxlane.lease-view.v1.schema.json",
+    "lease-view-renewing.v1.json": "ctxlane.lease-view.v1.schema.json",
+    "lease-view-revoked.v1.json": "ctxlane.lease-view.v1.schema.json",
+    "lease-view-closed.v1.json": "ctxlane.lease-view.v1.schema.json",
+    "lease-inspect-receipt.v1.json": "ctxlane.identity-lease-inspect-receipt.v1.schema.json",
+    "lease-renew-receipt.v1.json": "ctxlane.identity-lease-renew-receipt.v1.schema.json",
+    "lease-revoke-receipt.v1.json": "ctxlane.identity-lease-revoke-receipt.v1.schema.json",
+    "lease-close-receipt.v1.json": "ctxlane.identity-lease-close-receipt.v1.schema.json",
+    "lease-inspect-request.v1.json": "ctxlane.identity-lease-inspect.v1.schema.json",
+    "lease-renew-request.v1.json": "ctxlane.identity-lease-renew.v1.schema.json",
+    "lease-renew-acknowledgement.v1.json": "ctxlane.identity-lease-renew-acknowledgement.v1.schema.json",
+    "lease-revoke-request.v1.json": "ctxlane.identity-lease-revoke.v1.schema.json",
+    "lease-close-request.v1.json": "ctxlane.identity-lease-close.v1.schema.json",
     "automation-readiness-ready.v1.json": "ctxlane.automation-readiness.v1.schema.json",
     "automation-readiness-not-ready.v1.json": "ctxlane.automation-readiness.v1.schema.json",
     "automation-readiness-development-exception.v1.json": "ctxlane.automation-readiness.v1.schema.json",
     "automation-error.v1.json": "ctxlane.automation-error.v1.schema.json",
+    "profile-list.v1.json": "ctxlane.profile-list.v1.schema.json",
+    "service-health.v1.json": "ctxlane.service-health.v1.schema.json",
+    "service-metrics.v1.json": "ctxlane.service-metrics.v1.schema.json",
+    "execution-request.v1.json": "ctxlane.execution-request.v1.schema.json",
+    "execution-result.v1.json": "ctxlane.execution-result.v1.schema.json",
+    "execution-result-already-journaled.v1.json": "ctxlane.execution-result.v1.schema.json",
 }
 
 AUTHORIZATION_BINDINGS = (
@@ -262,6 +283,33 @@ def validate_resolved_lease_semantics(lease: dict[str, Any]) -> None:
         raise AssertionError("resolved lease timestamps are not monotonic")
 
 
+def validate_profile_list_semantics(profile_list: dict[str, Any]) -> None:
+    for profile in profile_list["profiles"]:
+        if profile["max_session_seconds"] < profile["lease_ttl_seconds"]:
+            raise AssertionError(
+                "profile session maximum is shorter than the lease TTL"
+            )
+
+
+def validate_execution_request_semantics(request: dict[str, Any]) -> None:
+    # `approved_harness_args` has a serde default in the private Rust wire
+    # type, so omission is equivalent to the empty bounded argument list.
+    args = request.get("approved_harness_args", [])
+    if args not in ([], ["--session", "fixed"]):
+        raise AssertionError("execution request contains unapproved harness args")
+    if request["service_generation"] < 1:
+        raise AssertionError("execution request has a zero service generation")
+
+
+def validate_execution_result_semantics(
+    result: dict[str, Any], request: dict[str, Any]
+) -> None:
+    if result["request_id"] != request["request_id"]:
+        raise AssertionError("execution result is not correlated to its request")
+    if result["production_qualified"]:
+        raise AssertionError("fixed-fake execution result is production qualified")
+
+
 def expect_invalid(
     validator: Draft202012Validator,
     value: dict[str, Any],
@@ -335,6 +383,107 @@ def main() -> None:
         examples["automation-readiness-development-exception.v1.json"]
     )
     validate_resolved_lease_semantics(examples["identity-lease-active.v1.json"])
+    for lease_view_name in (
+        "lease-view-active.v1.json",
+        "lease-view-per-lease-isolated.v1.json",
+        "lease-view-renewing.v1.json",
+        "lease-view-revoked.v1.json",
+        "lease-view-closed.v1.json",
+    ):
+        validate_resolved_lease_semantics(examples[lease_view_name])
+    validate_profile_list_semantics(examples["profile-list.v1.json"])
+    execution_request_validator = validators[
+        "ctxlane.execution-request.v1.schema.json"
+    ]
+    execution_request = examples["execution-request.v1.json"]
+    validate_execution_request_semantics(execution_request)
+    # The serde default is part of the current private Rust type: an omitted
+    # argument list remains a valid empty fixed-fake request.
+    without_args = copy.deepcopy(execution_request)
+    without_args.pop("approved_harness_args")
+    execution_request_validator.validate(without_args)
+    validate_execution_request_semantics(without_args)
+    for invalid_args in (
+        ["--command"],
+        ["--session", "other"],
+        ["--session", "fixed", "extra"],
+    ):
+        invalid = copy.deepcopy(execution_request)
+        invalid["approved_harness_args"] = invalid_args
+        expect_invalid(
+            execution_request_validator,
+            invalid,
+            f"execution request unapproved args: {invalid_args!r}",
+        )
+    invalid = copy.deepcopy(execution_request)
+    invalid["service_generation"] = 0
+    expect_invalid(execution_request_validator, invalid, "zero execution service generation")
+    invalid = copy.deepcopy(execution_request)
+    invalid["request_id"] = "-leading-punctuation"
+    expect_invalid(execution_request_validator, invalid, "leading punctuation request ID")
+    invalid = copy.deepcopy(execution_request)
+    invalid["request_id"] = "x" * 65
+    expect_invalid(execution_request_validator, invalid, "oversize execution request ID")
+    invalid = copy.deepcopy(execution_request)
+    invalid["argv"] = ["/bin/sh"]
+    expect_invalid(execution_request_validator, invalid, "unmodelled execution launch field")
+
+    execution_result_validator = validators["ctxlane.execution-result.v1.schema.json"]
+    execution_result = examples["execution-result.v1.json"]
+    validate_execution_result_semantics(execution_result, execution_request)
+    already_journaled = examples["execution-result-already-journaled.v1.json"]
+    validate_execution_result_semantics(already_journaled, execution_request)
+    invalid = copy.deepcopy(execution_result)
+    invalid["production_qualified"] = True
+    expect_invalid(
+        execution_result_validator,
+        invalid,
+        "fixed-fake execution result marked production qualified",
+    )
+    invalid = copy.deepcopy(execution_result)
+    invalid["status"] = "launched"
+    expect_invalid(execution_result_validator, invalid, "unmodelled execution result status")
+    invalid = copy.deepcopy(execution_result)
+    invalid["request_id"] = "other-request"
+    execution_result_validator.validate(invalid)
+    expect_semantic_invalid(
+        lambda: validate_execution_result_semantics(invalid, execution_request),
+        "execution result correlation mismatch",
+    )
+    invalid = copy.deepcopy(execution_result)
+    invalid["execution_handle"] = "exec_01ARZ3NDEKTSV4RRFFQ69G5FB1"
+    expect_invalid(
+        execution_result_validator,
+        invalid,
+        "execution result execution handle",
+    )
+
+    # MCP lifecycle params are intentionally smaller than the private lease
+    # control. They carry only correlation and the opaque lease reference;
+    # row versions, fencing generations, credentials, and paths are rejected
+    # by each operation schema. Renewal acknowledgement is a separate,
+    # authenticated harness-channel object and is not accepted as MCP params.
+    for schema_name, example_name in (
+        ("ctxlane.identity-lease-inspect.v1.schema.json", "lease-inspect-request.v1.json"),
+        ("ctxlane.identity-lease-renew.v1.schema.json", "lease-renew-request.v1.json"),
+        ("ctxlane.identity-lease-revoke.v1.schema.json", "lease-revoke-request.v1.json"),
+        ("ctxlane.identity-lease-close.v1.schema.json", "lease-close-request.v1.json"),
+    ):
+        operation_validator = validators[schema_name]
+        operation_request = examples[example_name]
+        invalid = copy.deepcopy(operation_request)
+        invalid["expected_row_version"] = 1
+        expect_invalid(operation_validator, invalid, f"{schema_name} row-version control")
+        invalid = copy.deepcopy(operation_request)
+        invalid["fencing_generation"] = 1
+        expect_invalid(operation_validator, invalid, f"{schema_name} fencing control")
+
+    ack_validator = validators[
+        "ctxlane.identity-lease-renew-acknowledgement.v1.schema.json"
+    ]
+    invalid_ack = copy.deepcopy(examples["lease-renew-acknowledgement.v1.json"])
+    invalid_ack["expected_row_version"] = 1
+    expect_invalid(ack_validator, invalid_ack, "renewal acknowledgement row-version control")
 
     vector = load_json(EXAMPLE_ROOT / "work-order-signing-vector.v1.json")
     if any("private" in key.lower() or "seed" in key.lower() for key in vector):
@@ -678,6 +827,73 @@ def main() -> None:
                         "automation error operation/code/lease_id matrix mismatch: "
                         f"{operation}/{code}/{lease_id!r}"
                     )
+
+    profile_list_validator = validators["ctxlane.profile-list.v1.schema.json"]
+    profile_list = examples["profile-list.v1.json"]
+    invalid = copy.deepcopy(profile_list)
+    invalid["profiles"][0]["environment_count"] = 0
+    expect_invalid(profile_list_validator, invalid, "eligible profile without environments")
+    invalid = copy.deepcopy(profile_list)
+    invalid["profiles"][0]["roles"] = []
+    expect_invalid(profile_list_validator, invalid, "eligible profile without roles")
+    invalid = copy.deepcopy(profile_list)
+    invalid["profiles"][0]["caller_subject_count"] = 0
+    expect_invalid(profile_list_validator, invalid, "eligible profile without caller subjects")
+    invalid = copy.deepcopy(profile_list)
+    invalid["profiles"][0]["require_workload_identity"] = False
+    invalid["profiles"][0]["authentication_exception_acknowledged"] = True
+    expect_invalid(profile_list_validator, invalid, "WIF profile with authentication exception")
+    invalid = copy.deepcopy(profile_list)
+    invalid["profiles"][1]["authentication_exception_acknowledged"] = True
+    expect_invalid(
+        profile_list_validator,
+        invalid,
+        "workload-identity-required profile with authentication exception",
+    )
+    allowed_exception = copy.deepcopy(profile_list)
+    allowed_exception["profiles"][1]["require_workload_identity"] = False
+    allowed_exception["profiles"][1]["authentication_exception_acknowledged"] = True
+    profile_list_validator.validate(allowed_exception)
+    invalid = copy.deepcopy(profile_list)
+    invalid["profiles"][0]["max_session_seconds"] = (
+        invalid["profiles"][0]["lease_ttl_seconds"] - 1
+    )
+    profile_list_validator.validate(invalid)
+    expect_semantic_invalid(
+        lambda: validate_profile_list_semantics(invalid),
+        "profile session maximum shorter than lease TTL",
+    )
+    boundary = copy.deepcopy(profile_list)
+    boundary["profiles"][0]["max_session_seconds"] = boundary["profiles"][0][
+        "lease_ttl_seconds"
+    ]
+    validate_profile_list_semantics(boundary)
+
+    health_validator = validators["ctxlane.service-health.v1.schema.json"]
+    health = examples["service-health.v1.json"]
+    health_gates = [
+        "process_liveness",
+        "store_available",
+        "recovery_complete",
+        "controller_channel_ready",
+        "policy_trust_root_valid",
+        "profile_readiness",
+        "harness_ready",
+        "capacity_available",
+        "audit_export_healthy",
+    ]
+    all_ready = copy.deepcopy(health)
+    for gate in health_gates:
+        all_ready[gate] = True
+    all_ready["ready"] = True
+    health_validator.validate(all_ready)
+    conservative = copy.deepcopy(all_ready)
+    conservative["ready"] = False
+    health_validator.validate(conservative)
+    for gate in health_gates:
+        invalid = copy.deepcopy(all_ready)
+        invalid[gate] = False
+        expect_invalid(health_validator, invalid, f"ready result with failed {gate} gate")
 
     print(
         f"validated {len(schemas)} schemas, {len(examples)} examples, "

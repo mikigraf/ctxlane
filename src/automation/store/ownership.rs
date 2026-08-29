@@ -40,6 +40,50 @@ pub(super) fn caller_matches(
     ))
 }
 
+/// Compare the raw caller and host bindings before reconstructing any lease,
+/// request, clock, status, process, or audit state. Missing, foreign-caller,
+/// and foreign-host probes deliberately collapse to `false`.
+pub(super) fn caller_and_host_matches(
+    transaction: &Transaction<'_>,
+    lease_id: &LeaseId,
+    caller: &CallerSubject,
+    host: &crate::automation::contracts::HostIdentity,
+) -> Result<bool, StoreError> {
+    let bindings = transaction
+        .query_row(
+            "SELECT CAST(l.authenticated_caller AS BLOB),
+                    CAST(r.authenticated_caller AS BLOB),
+                    CAST(l.host_identity AS BLOB),
+                    CAST(r.host_identity AS BLOB)
+             FROM leases l
+             JOIN lease_requests r ON r.request_record_id = l.request_record_id
+             WHERE l.lease_id = ?1",
+            [lease_id.as_str()],
+            |row| {
+                Ok((
+                    row.get::<_, Option<Vec<u8>>>(0)?,
+                    row.get::<_, Option<Vec<u8>>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| StoreError::IntegrityCheckFailed)?;
+    let expected_caller = caller.as_str().as_bytes();
+    let expected_host = host.as_str().as_bytes();
+    Ok(matches!(
+        bindings,
+        Some((Some(ref lease_caller), Some(ref request_caller), Some(ref lease_host), Some(ref request_host)))
+            if lease_caller.as_slice() == expected_caller
+                && request_caller.as_slice() == expected_caller
+                && lease_caller == request_caller
+                && lease_host.as_slice() == expected_host
+                && request_host.as_slice() == expected_host
+                && lease_host == request_host
+    ))
+}
+
 /// The sole foreign-caller mutation exception is an exact acknowledgement of
 /// the current generation's unresolved RENEWING transition. Raw casts keep a
 /// corrupt foreign row on the common denial path unless every gate is exact.

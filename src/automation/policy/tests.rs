@@ -247,3 +247,45 @@ fn copied_credentials_are_refused_for_shared_local_and_pr_exception_shapes() {
         );
     }
 }
+
+#[test]
+fn resolver_policy_must_bind_to_the_exact_request_and_authenticated_peer() {
+    let request: IdentityLeaseRequest = serde_json::from_str(include_str!(
+        "../../../schemas/examples/identity-lease-request.v1.json"
+    ))
+    .unwrap_or_else(|error| panic!("request fixture: {error}"));
+    let caller = parsed::<CallerSubject>("caller:local-controller");
+    let host = parsed::<HostIdentity>("host:runner-01");
+    let mut policy = baseline();
+    policy.source_request_digest = request
+        .authority_digest()
+        .unwrap_or_else(|error| panic!("request digest: {error}"));
+    policy.client_request_id = request.client_request_id.clone();
+    policy.tenant_id = request.tenant_id.clone();
+    policy.work_order_id = request.work_order_id.clone();
+    policy.work_order_digest = request.work_order_digest;
+    policy.run_id = request.run_id.clone();
+    policy.attempt_id = request.attempt_id.clone();
+    policy.role = request.role;
+    policy.provider = request.provider;
+    policy.profile_uid = request.profile_uid.clone();
+    policy.profile_ref = request.profile_ref.clone();
+    policy.repository = request.repository.clone();
+    policy.workspace_id = request.workspace_id.clone();
+    policy.environment = request.environment.clone();
+    policy.caller_subject = caller.clone();
+    policy.host_identity = host.clone();
+    policy.requested_ttl_seconds = request.requested_ttl_seconds.get();
+    policy.signed_expires_at = request.work_order_authorization.expires_at.clone();
+    policy.capacity_claim.profile_uid = request.profile_uid.clone();
+    policy.capacity_claim.provider = request.provider;
+    policy.capacity_claim.caller_subject = caller.clone();
+    policy.capacity_claim.host_identity = host.clone();
+
+    assert!(policy.matches_request_binding(&request, &caller, &host));
+    assert!(!policy.matches_request_binding(&request, &parsed("caller:other"), &host));
+
+    let mut changed_request = request;
+    changed_request.environment = parsed("staging");
+    assert!(!policy.matches_request_binding(&changed_request, &caller, &host));
+}

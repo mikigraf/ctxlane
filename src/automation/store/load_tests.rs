@@ -51,6 +51,7 @@ impl Fixture {
             &self.paths,
             &self.installation,
             &stamp("2026-08-22T10:00:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("open: {error:?}"))
         .into_ready(&stamp("2026-08-22T10:00:01Z"))
@@ -644,7 +645,7 @@ fn replay_loader_rejects_audit_chain_corruption() {
                     service_instance_id, boot_identity, start_outcome,
                     started_at_utc, started_at_seconds, started_at_nanos
                  ) VALUES (
-                    'service_00000000000000000000000009', NULL, 'RECOVERY_INCOMPLETE',
+                    'service_00000000000000000000000009', 'boot:00000000-0000-0000-0000-000000000001', 'RECOVERY_INCOMPLETE',
                     '2026-08-22T10:00:04Z', 1787392804, 0
                  );
                  UPDATE audit_events SET service_generation = (

@@ -1,6 +1,9 @@
+use std::collections::BTreeSet;
 use std::fs;
 
 use tempfile::TempDir;
+
+use crate::model::AutomationRole;
 
 use super::*;
 
@@ -67,4 +70,89 @@ fn failed_post_remove_cleanup_restores_metadata_and_allows_retry() {
             .retired_profile_uids
             .contains(expected.profile_uid())
     );
+}
+
+#[test]
+fn automation_edit_replaces_policy_through_profile_lifecycle_locks() {
+    let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
+    let paths = AppPaths::for_root(temporary.path().join("ctxlane"));
+    let store = MetadataStore::new(paths);
+    store
+        .initialize()
+        .unwrap_or_else(|error| panic!("initialize: {error}"));
+    let receipt = add_profile(
+        &store,
+        ProfileDraft::Claude {
+            name: Name::parse("automation").unwrap_or_else(|error| panic!("name: {error}")),
+            auth: ClaudeAuth::ApiKey,
+            secret_ref: None,
+            account_hint: None,
+            expected_organization: None,
+            wif: None,
+        },
+    )
+    .unwrap_or_else(|error| panic!("add profile: {error}"));
+    let expected = store
+        .load_config()
+        .unwrap_or_else(|error| panic!("load profile: {error}"))
+        .profiles
+        .get(&receipt.id)
+        .cloned()
+        .unwrap_or_else(|| panic!("profile exists"));
+    let policy = AutomationPolicy {
+        eligible: true,
+        environments: BTreeSet::from(["local-development".to_owned()]),
+        roles: BTreeSet::from([AutomationRole::Implementer]),
+        caller_subjects: BTreeSet::from(["caller:controller".to_owned()]),
+        require_workload_identity: false,
+        ..AutomationPolicy::default()
+    };
+    edit_profile_automation(&store, &receipt.id, &expected, policy.clone())
+        .unwrap_or_else(|error| panic!("edit automation policy: {error}"));
+    let updated = store
+        .load_config()
+        .unwrap_or_else(|error| panic!("load updated profile: {error}"));
+    assert_eq!(updated.profiles[&receipt.id].automation(), &policy);
+}
+
+#[test]
+fn automation_edit_refuses_an_active_profile_fence() {
+    let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
+    let paths = AppPaths::for_root(temporary.path().join("ctxlane"));
+    let store = MetadataStore::new(paths);
+    store
+        .initialize()
+        .unwrap_or_else(|error| panic!("initialize: {error}"));
+    let receipt = add_profile(
+        &store,
+        ProfileDraft::Claude {
+            name: Name::parse("fenced").unwrap_or_else(|error| panic!("name: {error}")),
+            auth: ClaudeAuth::ApiKey,
+            secret_ref: None,
+            account_hint: None,
+            expected_organization: None,
+            wif: None,
+        },
+    )
+    .unwrap_or_else(|error| panic!("add profile: {error}"));
+    let expected = store
+        .load_config()
+        .unwrap_or_else(|error| panic!("load profile: {error}"))
+        .profiles
+        .get(&receipt.id)
+        .cloned()
+        .unwrap_or_else(|| panic!("profile exists"));
+    fs::write(
+        store
+            .paths()
+            .profile_automation_fence(expected.profile_uid()),
+        "active",
+    )
+    .unwrap_or_else(|error| panic!("write fence marker: {error}"));
+    let Err(error) =
+        edit_profile_automation(&store, &receipt.id, &expected, AutomationPolicy::default())
+    else {
+        panic!("active automation fences must block policy edits");
+    };
+    assert!(matches!(error, Error::PolicyRefused(message) if message.contains("unresolved")));
 }

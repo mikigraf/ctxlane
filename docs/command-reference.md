@@ -2,7 +2,7 @@
 
 This page summarizes the current command surface. The installed binary is authoritative; use `ctxlane --help` and `ctxlane <command> --help` for parser-generated details.
 
-This command surface is fully standalone. Normal CLI and dashboard operations, local profile/context switching, authentication, and supported vendor runs do not start or require a service, controller, MCP server, ASF, or Runmill. The current binary exposes no lease-service or automation-MCP command.
+This command surface is fully standalone. Normal CLI and dashboard operations, local profile/context switching, authentication, and supported vendor runs do not start or require a service, controller, MCP server, ASF, or Runmill. The binary also exposes an explicit, Linux-only service lifecycle boundary. `ctxlane mcp serve --stdio` is a bounded client connector to that operator-owned authenticated service socket; it does not accept unauthenticated stdin as caller authority.
 
 Global options can be supplied with subcommands:
 
@@ -86,7 +86,15 @@ ctxlane profile add <claude|codex> <name> --auth <mode> [options]
 ctxlane profile list
 ctxlane profile show <provider:name>
 ctxlane profile remove <provider:name> [--delete-secret]
+ctxlane profile automation enable <provider:name> [policy options]
+ctxlane profile automation disable <provider:name>
 ```
+
+Append `--automation` to `profile show` for the non-secret operator policy
+projection: eligibility, allowed scope counts, roles, caller count, lease
+limits, concurrency mode, workload-identity requirement, and acknowledged
+exceptions. It never reads or prints a credential, token path, vendor home, or
+lease capability.
 
 Profile options:
 
@@ -119,9 +127,46 @@ A profile ID such as `codex:personal` is renameable, but its non-secret `profile
 
 Profile edit, rename, and removal refuse while the profile has a durable unresolved automation fence. The same per-profile signal gates commands that would use, export, migrate, or perform credential/vendor-state inspection against its vendor home. Recovery may retain the marker's representative alias plus validated same-provider current or historical aliases, all exclusively until the UID is clear. This check uses the existing profile-lock directory and never opens or starts an automation service, authority file, or lease database. Metadata-only `profile list`/`profile show`, ordinary status, context listing and `use`, and unrelated profiles remain available.
 
+`ctxlane automation status` is an explicit, read-only boundary diagnostic. It reports
+whether the operator authority file and durable lease-store path are present, and always
+reports the current composition as not production-qualified. `--json` emits the same
+fields for scripts. The command does not create directories, open the authority file or
+SQLite store, discover sockets, or start automation; ordinary standalone commands remain
+independent.
+
+`ctxlane automation doctor [--profile <provider:name>] [--json]` adds a bounded diagnostic
+projection of operator policy counts and the existing lease-store health. It validates the
+store read-only when one exists and reports provider identity, trusted-harness, credential-
+isolation, and execution readiness separately; this command never turns metadata into
+authority, starts a provider, or mutates a lease.
+
+The operator may inspect the durable lease journal without opening the service authority:
+
+```text
+ctxlane leases list [--active] [--json]
+ctxlane leases inspect <lease-id> [--json]
+ctxlane leases revoke <lease-id> --reason <reason>
+```
+
+List and inspect return only capability-free, non-secret projections and validate the
+store before reading it. The standalone revoke command currently refuses without an
+authenticated service binding; it never synthesizes caller identity or mutates the
+database. Revocation through the authenticated service remains the authoritative path.
+
 Without `--delete-secret`, removal retains any wrapper-held OS-keyring item. With `--delete-secret`, `ctxlane` also attempts to delete that item. If keyring cleanup fails, it attempts to restore the profile metadata; when rollback succeeds, the profile remains configured and the command returns the cleanup error. If rollback also fails, the command reports both failures and the metadata may already be absent. For a profile with a wrapper-held keyring reference, `--non-interactive` refuses this cleanup before changing metadata.
 
-New and config-v1-upgraded profiles carry an operator-owned automation policy with `eligible = false`. No current command edits that policy, and this release has no lease service, automation MCP server, or controller runtime. Its presence adds no service dependency to ordinary local CLI/TUI switching, and changing it by hand does not enable automation.
+New and config-v1-upgraded profiles carry an operator-owned automation policy with `eligible = false`. The local operator may edit that policy explicitly:
+
+```text
+ctxlane profile automation enable <provider:name> \
+  --environment <name> --role <implementer|local-reviewer|pr-reviewer> \
+  --caller-subject caller:<id> [policy limits]
+ctxlane profile automation disable <provider:name>
+```
+
+Repeat `--environment`, `--role`, and `--caller-subject` to replace each corresponding scope set. Limits include `--lease-ttl-seconds`, `--max-session-seconds`, `--max-concurrent-leases`, `--concurrency-mode`, and (for shared mode) `--shared-state-isolation-requirement`. Workload identity is required by default; use `--workload-identity required|optional` or the explicit `--require-workload-identity` / `--no-require-workload-identity` flag. Existing values are retained when an option is omitted, and the complete policy is validated before it is committed. Invalid combinations remain refused, including missing scopes, over-broad exceptions, non-WIF production policy without its explicit authentication acknowledgement, and shared mode without a declared isolation shape.
+
+These are local operator-only metadata mutations. They use the profile and lifecycle locks and refuse while the profile has an active unresolved automation fence. Repository content, repository-local configuration, MCP requests, and automation workers have no policy-editing route. Enabling this policy does not qualify the unqualified service or start execution; lease/execution paths remain fail-closed.
 
 ## Contexts and selection
 

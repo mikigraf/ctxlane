@@ -7,8 +7,11 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 pub(super) const AUDIT_PREFIX: &str = "audit_";
 pub(super) const CAPACITY_PREFIX: &str = "capacity_";
 pub(super) const LEASE_PREFIX: &str = "lease_";
+pub(super) const PROCESS_PREFIX: &str = "process_";
+pub(super) const RECOVERY_PREFIX: &str = "recovery_";
 pub(super) const REQUEST_PREFIX: &str = "request_";
 pub(super) const SERVICE_PREFIX: &str = "service_";
+pub(super) const SESSION_PREFIX: &str = "session_";
 pub(super) const STORE_PREFIX: &str = "store_";
 pub(super) const COLLISION_RETRIES: usize = 16;
 
@@ -47,7 +50,7 @@ fn encode_crockford(bytes: [u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LEASE_PREFIX, encode_crockford, random_id};
+    use super::{LEASE_PREFIX, RECOVERY_PREFIX, encode_crockford, random_id};
 
     #[test]
     fn crockford_encoding_is_fixed_width_and_canonical() {
@@ -59,5 +62,23 @@ mod tests {
         let generated = random_id(LEASE_PREFIX).unwrap_or_else(|()| panic!("randomness"));
         assert_eq!(generated.len(), 32);
         assert!(generated.starts_with(LEASE_PREFIX));
+    }
+
+    #[test]
+    fn recovery_proof_id_is_canonical_and_fixed_width() {
+        assert_eq!(RECOVERY_PREFIX, "recovery_");
+        let generated = random_id(RECOVERY_PREFIX).unwrap_or_else(|()| panic!("randomness"));
+        assert_eq!(generated.len(), 35);
+        assert!(generated.starts_with(RECOVERY_PREFIX));
+        let body = &generated[RECOVERY_PREFIX.len()..];
+        assert_eq!(body.len(), 26);
+        let first = body.as_bytes()[0];
+        assert!((b'0'..=b'7').contains(&first));
+        for byte in body.bytes() {
+            assert!(
+                matches!(byte, b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z'),
+                "unexpected crockford byte: {byte}"
+            );
+        }
     }
 }

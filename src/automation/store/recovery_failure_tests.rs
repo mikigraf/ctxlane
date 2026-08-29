@@ -164,6 +164,7 @@ fn prior_requested_transition_rolls_back_lease_and_audit_statements() {
             &fixture.paths,
             &fixture.profile.installation,
             &stamp("2026-08-22T10:01:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("requested recovery open: {error:?}"));
         let before = full_graph(&recovering);
@@ -242,6 +243,7 @@ fn terminal_capacity_cleanup_rolls_back_release_and_cas_bump_together() {
             &fixture.paths,
             &fixture.profile.installation,
             &stamp("2026-08-22T10:01:00Z"),
+            super::ServiceStartEvidence::test_fixture(),
         )
         .unwrap_or_else(|error| panic!("terminal recovery open: {error:?}"));
         let before = full_graph(&recovering);
@@ -280,6 +282,7 @@ fn recovery_commit_ambiguity_retains_interlocks_and_blocks_same_process_readines
         &fixture.paths,
         &fixture.profile.installation,
         &stamp("2026-08-22T10:01:00Z"),
+        super::ServiceStartEvidence::test_fixture(),
     )
     .unwrap_or_else(|error| panic!("ambiguous recovery open: {error:?}"));
     let before = full_graph(&recovering);

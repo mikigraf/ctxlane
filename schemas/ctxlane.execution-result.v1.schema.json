@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/mikigraf/ctxlane/main/schemas/ctxlane.execution-result.v1.schema.json",
+  "title": "ctxlane execution admission result v1",
+  "description": "Private local result for the bounded, credential-free fixed-fake provider harness.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "operation",
+    "status",
+    "request_id",
+    "harness",
+    "production_qualified"
+  ],
+  "properties": {
+    "schema": { "const": "ctxlane.execution-result/v1" },
+    "operation": { "const": "execution-start" },
+    "status": {
+      "enum": ["started", "already-journaled"]
+    },
+    "request_id": { "$ref": "#/$defs/requestId" },
+    "harness": { "const": "fixed-fake-provider-v1" },
+    "production_qualified": { "const": false }
+  },
+  "$defs": {
+    "requestId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$(?![\\s\\S])"
+    }
+  }
+}
