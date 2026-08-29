@@ -738,6 +738,24 @@ impl AutomationService {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn install_request_deadline(
+        &self,
+        deadline: Instant,
+    ) -> Result<crate::automation::store::RequestDeadlineGuard, ServiceError> {
+        self.store
+            .install_request_deadline(deadline)
+            .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_request_deadline(
+        &self,
+        guard: &crate::automation::store::RequestDeadlineGuard,
+    ) -> Result<bool, ServiceError> {
+        self.store.clear_request_deadline(guard).map_err(Into::into)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn response_for_authenticated_message(
         &mut self,
         message: &AuthenticatedMessage<'_>,

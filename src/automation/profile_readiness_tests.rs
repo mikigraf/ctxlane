@@ -255,6 +255,131 @@ fn probe_pool_worker_construction_failure_is_fail_closed() {
     assert!(create_probe_pool(Some(0)).is_err());
 }
 
+#[test]
+fn late_success_is_refused_after_adapter_return() {
+    struct LateSuccess;
+    impl ProviderReadinessAdapter for LateSuccess {
+        fn probe(
+            &self,
+            query: &ProviderReadinessQuery<'_>,
+        ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+            std::thread::sleep(query.deadline.remaining() + Duration::from_millis(2));
+            Ok(ProviderReadinessEvidence::ready(
+                AutomationAuthMode::Wif,
+                id("service-account:late"),
+                id("chatgpt-workspace:late"),
+                id("exec_01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+                IsolationClassification::CredentialIsolated,
+            ))
+        }
+    }
+
+    let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let profile_ref: ProfileRef = id("codex:automation");
+    let environment: EnvironmentName = id("production");
+    let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
+    let query = ProviderReadinessQuery {
+        profile_uid: &profile_uid,
+        profile_ref: &profile_ref,
+        provider: Provider::Codex,
+        auth_mode: AutomationAuthMode::Wif,
+        environment: &environment,
+        role: AgentRole::Implementer,
+        now: &now,
+        deadline: ProbeDeadline::after(Duration::from_millis(2)),
+    };
+    let (job, response) = test_probe_job_with_response(Arc::new(LateSuccess), &query);
+    run_probe_job(job);
+    assert_eq!(
+        response.recv_timeout(Duration::from_millis(20)),
+        Ok(Err(ReadinessRefusal::ProbeTimedOut))
+    );
+}
+
+#[test]
+fn adapter_panic_is_contained_and_pool_remains_usable() {
+    struct Panics;
+    impl ProviderReadinessAdapter for Panics {
+        fn probe(
+            &self,
+            _query: &ProviderReadinessQuery<'_>,
+        ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+            panic!("injected adapter panic")
+        }
+    }
+
+    let pool = ProbePool::create(None).unwrap_or_else(|_| panic!("create pool"));
+    let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let profile_ref: ProfileRef = id("codex:automation");
+    let environment: EnvironmentName = id("production");
+    let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
+    let query = adapter_query(&profile_uid, &profile_ref, &environment, &now);
+    assert_eq!(
+        pool.probe(Arc::new(Panics), &query),
+        Err(ReadinessRefusal::ProbeTimedOut)
+    );
+    assert!(pool.worker_count() <= BOUNDED_PROBE_WORKERS);
+    assert_eq!(
+        pool.shutdown(Duration::from_millis(100)),
+        ProbeShutdown::Complete
+    );
+}
+
+#[test]
+fn partial_spawn_failure_joins_every_started_worker() {
+    let Err(error) = ProbePool::create(Some(2)) else {
+        panic!("partial construction unexpectedly succeeded");
+    };
+    assert_eq!(error.live_workers_after_cleanup, 0);
+}
+
+#[test]
+fn permanently_stalled_pool_stays_fixed_and_shutdown_closes_admission() {
+    struct PermanentlyStalled;
+    impl ProviderReadinessAdapter for PermanentlyStalled {
+        fn probe(
+            &self,
+            _query: &ProviderReadinessQuery<'_>,
+        ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    let pool = ProbePool::create(None).unwrap_or_else(|_| panic!("create pool"));
+    let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let profile_ref: ProfileRef = id("codex:automation");
+    let environment: EnvironmentName = id("production");
+    let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
+    for _ in 0..(BOUNDED_PROBE_WORKERS + BOUNDED_PROBE_QUEUE + 4) {
+        let query = ProviderReadinessQuery {
+            deadline: ProbeDeadline::after(Duration::from_millis(1)),
+            ..adapter_query(&profile_uid, &profile_ref, &environment, &now)
+        };
+        assert_eq!(
+            pool.probe(Arc::new(PermanentlyStalled), &query),
+            Err(ReadinessRefusal::ProbeTimedOut)
+        );
+    }
+    let snapshot = pool.work_snapshot();
+    assert!(snapshot.active <= BOUNDED_PROBE_WORKERS);
+    assert!(snapshot.queued <= BOUNDED_PROBE_QUEUE);
+    assert!(snapshot.peak_active <= BOUNDED_PROBE_WORKERS);
+    assert!(snapshot.peak_queued <= BOUNDED_PROBE_QUEUE);
+    assert_eq!(
+        pool.shutdown(Duration::from_millis(5)),
+        ProbeShutdown::TimedOut
+    );
+    let query = adapter_query(&profile_uid, &profile_ref, &environment, &now);
+    assert_eq!(
+        pool.probe(Arc::new(PermanentlyStalled), &query),
+        Err(ReadinessRefusal::ProbeTimedOut)
+    );
+    assert_eq!(pool.worker_count(), BOUNDED_PROBE_WORKERS);
+    assert_eq!(pool.live_worker_count(), BOUNDED_PROBE_WORKERS);
+}
+
 fn probe_signed_claims(
     subject: &str,
     workspace: &str,

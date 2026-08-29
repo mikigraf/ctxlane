@@ -168,6 +168,9 @@ fn handle_lease_inspect(
             serde_json::to_vec(&response).map_err(|_| ServiceError::StoreFailed)?
         }
         Err(error) => {
+            if super::AutomationService::fatal_channel_error(ServiceError::Store(error)) {
+                return Err(ServiceError::Store(error));
+            }
             let response = McpErrorResponse::redacted(
                 Some(request_id.clone()),
                 error.inspect_automation_error(
@@ -194,6 +197,9 @@ fn handle_lease_acquire(
             serde_json::to_vec(&response).map_err(|_| ServiceError::StoreFailed)
         }
         Err(error) => {
+            if super::AutomationService::fatal_channel_error(error) {
+                return Err(error);
+            }
             let automation_error = error.automation_error(
                 AutomationOperation::LeaseAcquire,
                 Some(request.client_request_id.clone()),

@@ -208,10 +208,36 @@ pub(crate) trait ProviderReadinessAdapter: Send + Sync {
 
 const BOUNDED_PROBE_WORKERS: usize = 4;
 const BOUNDED_PROBE_QUEUE: usize = 8;
-static ACTIVE_PROBE_WORK: AtomicUsize = AtomicUsize::new(0);
-static QUEUED_PROBE_WORK: AtomicUsize = AtomicUsize::new(0);
-static PEAK_ACTIVE_PROBE_WORK: AtomicUsize = AtomicUsize::new(0);
-static PEAK_QUEUED_PROBE_WORK: AtomicUsize = AtomicUsize::new(0);
+static BOUNDED_PROBE_POOL: OnceLock<Result<ProbePool, ProbePoolCreateError>> = OnceLock::new();
+
+#[derive(Default)]
+struct ProbeWorkCounters {
+    active: AtomicUsize,
+    queued: AtomicUsize,
+    peak_active: AtomicUsize,
+    peak_queued: AtomicUsize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ProbeWorkSnapshot {
+    active: usize,
+    queued: usize,
+    peak_active: usize,
+    peak_queued: usize,
+}
+
+impl ProbeWorkCounters {
+    #[cfg(test)]
+    fn snapshot(&self) -> ProbeWorkSnapshot {
+        ProbeWorkSnapshot {
+            active: self.active.load(Ordering::Relaxed),
+            queued: self.queued.load(Ordering::Relaxed),
+            peak_active: self.peak_active.load(Ordering::Relaxed),
+            peak_queued: self.peak_queued.load(Ordering::Relaxed),
+        }
+    }
+}
 
 struct OwnedProviderReadinessQuery {
     profile_uid: ProfileUid,
@@ -256,6 +282,7 @@ struct ProbeJob {
     adapter: Arc<dyn ProviderReadinessAdapter>,
     query: OwnedProviderReadinessQuery,
     reply: mpsc::SyncSender<Result<ProviderReadinessEvidence, ReadinessRefusal>>,
+    counters: Arc<ProbeWorkCounters>,
 }
 
 fn record_peak(peak: &AtomicUsize, value: usize) {
@@ -268,20 +295,20 @@ fn record_peak(peak: &AtomicUsize, value: usize) {
     }
 }
 
-fn try_reserve_queued_probe() -> bool {
-    let mut queued = QUEUED_PROBE_WORK.load(Ordering::Relaxed);
+fn try_reserve_queued_probe(counters: &ProbeWorkCounters) -> bool {
+    let mut queued = counters.queued.load(Ordering::Relaxed);
     loop {
         if queued >= BOUNDED_PROBE_QUEUE {
             return false;
         }
-        match QUEUED_PROBE_WORK.compare_exchange_weak(
+        match counters.queued.compare_exchange_weak(
             queued,
             queued + 1,
             Ordering::Relaxed,
             Ordering::Relaxed,
         ) {
             Ok(_) => {
-                record_peak(&PEAK_QUEUED_PROBE_WORK, queued + 1);
+                record_peak(&counters.peak_queued, queued + 1);
                 return true;
             }
             Err(next) => queued = next,
@@ -294,59 +321,228 @@ fn run_probe_job(job: ProbeJob) {
         adapter,
         query,
         reply,
+        counters,
     } = job;
-    QUEUED_PROBE_WORK.fetch_sub(1, Ordering::Relaxed);
+    counters.queued.fetch_sub(1, Ordering::Relaxed);
     if query.deadline.expired() {
         let _ = reply.try_send(Err(ReadinessRefusal::ProbeTimedOut));
         return;
     }
-    let active = ACTIVE_PROBE_WORK.fetch_add(1, Ordering::Relaxed) + 1;
-    record_peak(&PEAK_ACTIVE_PROBE_WORK, active);
+    let active = counters.active.fetch_add(1, Ordering::Relaxed) + 1;
+    record_peak(&counters.peak_active, active);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         adapter.probe(&query.borrowed())
     }))
     .unwrap_or(Err(ReadinessRefusal::ProbeTimedOut));
-    ACTIVE_PROBE_WORK.fetch_sub(1, Ordering::Relaxed);
+    counters.active.fetch_sub(1, Ordering::Relaxed);
+    let result = if query.deadline.expired() {
+        Err(ReadinessRefusal::ProbeTimedOut)
+    } else {
+        result
+    };
     let _ = reply.try_send(result);
 }
 
-fn create_probe_pool(
-    simulated_spawn_failure: Option<usize>,
-) -> Result<mpsc::SyncSender<ProbeJob>, ()> {
-    let (sender, receiver) = mpsc::sync_channel::<ProbeJob>(BOUNDED_PROBE_QUEUE);
-    let receiver = Arc::new(Mutex::new(receiver));
-    for index in 0..BOUNDED_PROBE_WORKERS {
-        if simulated_spawn_failure == Some(index) {
-            return Err(());
-        }
-        let receiver = Arc::clone(&receiver);
-        std::thread::Builder::new()
-            .name(format!("ctxlane-readiness-{index}"))
-            .spawn(move || {
-                loop {
-                    let job = {
-                        let Ok(receiver) = receiver.lock() else {
-                            return;
-                        };
-                        match receiver.recv() {
-                            Ok(job) => job,
-                            Err(_) => return,
-                        }
-                    };
-                    run_probe_job(job);
-                }
-            })
-            .map_err(|_| ())?;
+struct LiveProbeWorker(Arc<AtomicUsize>);
+
+impl LiveProbeWorker {
+    fn started(live_workers: Arc<AtomicUsize>) -> Self {
+        live_workers.fetch_add(1, Ordering::Relaxed);
+        Self(live_workers)
     }
-    Ok(sender)
 }
 
-fn bounded_probe_sender() -> Result<&'static mpsc::SyncSender<ProbeJob>, ReadinessRefusal> {
-    static SENDER: OnceLock<Result<mpsc::SyncSender<ProbeJob>, ()>> = OnceLock::new();
-    SENDER
-        .get_or_init(|| create_probe_pool(None))
+impl Drop for LiveProbeWorker {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct ProbePoolCreateError {
+    #[allow(dead_code)]
+    live_workers_after_cleanup: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProbeShutdown {
+    Complete,
+    TimedOut,
+}
+
+struct ProbePool {
+    sender: Mutex<Option<mpsc::SyncSender<ProbeJob>>>,
+    #[allow(dead_code)] // owns worker joins on non-Linux library consumers
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    counters: Arc<ProbeWorkCounters>,
+    #[allow(dead_code)]
+    live_workers: Arc<AtomicUsize>,
+}
+
+impl ProbePool {
+    fn create(simulated_spawn_failure: Option<usize>) -> Result<Self, ProbePoolCreateError> {
+        let (sender, receiver) = mpsc::sync_channel::<ProbeJob>(BOUNDED_PROBE_QUEUE);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let live_workers = Arc::new(AtomicUsize::new(0));
+        let mut workers: Vec<std::thread::JoinHandle<()>> =
+            Vec::with_capacity(BOUNDED_PROBE_WORKERS);
+        for index in 0..BOUNDED_PROBE_WORKERS {
+            if simulated_spawn_failure == Some(index) {
+                drop(sender);
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                return Err(ProbePoolCreateError {
+                    live_workers_after_cleanup: live_workers.load(Ordering::Acquire),
+                });
+            }
+            let receiver = Arc::clone(&receiver);
+            let worker_lifecycle = Arc::clone(&live_workers);
+            let Ok(worker) = std::thread::Builder::new()
+                .name(format!("ctxlane-readiness-{index}"))
+                .spawn(move || {
+                    let _live = LiveProbeWorker::started(worker_lifecycle);
+                    loop {
+                        let job = {
+                            let Ok(receiver) = receiver.lock() else {
+                                return;
+                            };
+                            match receiver.recv() {
+                                Ok(job) => job,
+                                Err(_) => return,
+                            }
+                        };
+                        run_probe_job(job);
+                    }
+                })
+            else {
+                drop(sender);
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                return Err(ProbePoolCreateError {
+                    live_workers_after_cleanup: live_workers.load(Ordering::Acquire),
+                });
+            };
+            workers.push(worker);
+        }
+        Ok(Self {
+            sender: Mutex::new(Some(sender)),
+            workers: Mutex::new(workers),
+            counters: Arc::new(ProbeWorkCounters::default()),
+            live_workers,
+        })
+    }
+
+    fn probe(
+        &self,
+        adapter: Arc<dyn ProviderReadinessAdapter>,
+        query: &ProviderReadinessQuery<'_>,
+    ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+        query.deadline.check()?;
+        let sender = self
+            .sender
+            .lock()
+            .ok()
+            .and_then(|sender| sender.as_ref().cloned())
+            .ok_or(ReadinessRefusal::ProbeTimedOut)?;
+        if !try_reserve_queued_probe(&self.counters) {
+            return Err(ReadinessRefusal::ProbeTimedOut);
+        }
+        let (reply, response) = mpsc::sync_channel(1);
+        if sender
+            .try_send(ProbeJob {
+                adapter,
+                query: OwnedProviderReadinessQuery::from_borrowed(query),
+                reply,
+                counters: Arc::clone(&self.counters),
+            })
+            .is_err()
+        {
+            self.counters.queued.fetch_sub(1, Ordering::Relaxed);
+            return Err(ReadinessRefusal::ProbeTimedOut);
+        }
+        let result = response
+            .recv_timeout(query.deadline.remaining())
+            .map_err(|_| ReadinessRefusal::ProbeTimedOut)?;
+        query.deadline.check()?;
+        let evidence = result?;
+        query.deadline.check()?;
+        Ok(evidence)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn shutdown(&self, timeout: Duration) -> ProbeShutdown {
+        if let Ok(mut sender) = self.sender.lock() {
+            sender.take();
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+        loop {
+            let Ok(mut workers) = self.workers.lock() else {
+                return ProbeShutdown::TimedOut;
+            };
+            let mut index = workers.len();
+            while index > 0 {
+                index -= 1;
+                if workers[index].is_finished() {
+                    let worker = workers.swap_remove(index);
+                    let _ = worker.join();
+                }
+            }
+            if workers.is_empty() {
+                return ProbeShutdown::Complete;
+            }
+            drop(workers);
+            if Instant::now() >= deadline {
+                return ProbeShutdown::TimedOut;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(test)]
+    fn worker_count(&self) -> usize {
+        self.workers.lock().map_or(0, |workers| workers.len())
+    }
+
+    #[cfg(test)]
+    fn live_worker_count(&self) -> usize {
+        self.live_workers.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn work_snapshot(&self) -> ProbeWorkSnapshot {
+        self.counters.snapshot()
+    }
+}
+
+#[cfg(test)]
+fn create_probe_pool(
+    simulated_spawn_failure: Option<usize>,
+) -> Result<ProbePool, ProbePoolCreateError> {
+    ProbePool::create(simulated_spawn_failure)
+}
+
+fn bounded_probe_pool() -> Result<&'static ProbePool, ReadinessRefusal> {
+    BOUNDED_PROBE_POOL
+        .get_or_init(|| ProbePool::create(None))
         .as_ref()
-        .map_err(|()| ReadinessRefusal::ProbeTimedOut)
+        .map_err(|_| ReadinessRefusal::ProbeTimedOut)
+}
+
+/// Close admission and join all fixed probe workers within the caller's
+/// shutdown budget. Stalled trusted adapters retain only the already-fixed
+/// worker ownership; no detached replacement threads are created.
+#[cfg(target_os = "linux")]
+pub(crate) fn shutdown_bounded_probe_pool(timeout: Duration) -> bool {
+    match BOUNDED_PROBE_POOL.get() {
+        None => true,
+        Some(Ok(pool)) => pool.shutdown(timeout) == ProbeShutdown::Complete,
+        Some(Err(_)) => true,
+    }
 }
 
 /// Invoke a provider adapter through the fixed process-wide worker pool.
@@ -356,26 +552,7 @@ pub(crate) fn probe_with_bounded_executor(
     adapter: Arc<dyn ProviderReadinessAdapter>,
     query: &ProviderReadinessQuery<'_>,
 ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
-    query.deadline.check()?;
-    let sender = bounded_probe_sender()?;
-    if !try_reserve_queued_probe() {
-        return Err(ReadinessRefusal::ProbeTimedOut);
-    }
-    let (reply, response) = mpsc::sync_channel(1);
-    if sender
-        .try_send(ProbeJob {
-            adapter,
-            query: OwnedProviderReadinessQuery::from_borrowed(query),
-            reply,
-        })
-        .is_err()
-    {
-        QUEUED_PROBE_WORK.fetch_sub(1, Ordering::Relaxed);
-        return Err(ReadinessRefusal::ProbeTimedOut);
-    }
-    response
-        .recv_timeout(query.deadline.remaining())
-        .map_err(|_| ReadinessRefusal::ProbeTimedOut)?
+    bounded_probe_pool()?.probe(adapter, query)
 }
 
 #[cfg(test)]
@@ -385,12 +562,15 @@ fn bounded_probe_worker_count() -> usize {
 
 #[cfg(test)]
 fn bounded_probe_work_snapshot() -> (usize, usize, usize, usize) {
-    (
-        ACTIVE_PROBE_WORK.load(Ordering::Relaxed),
-        QUEUED_PROBE_WORK.load(Ordering::Relaxed),
-        PEAK_ACTIVE_PROBE_WORK.load(Ordering::Relaxed),
-        PEAK_QUEUED_PROBE_WORK.load(Ordering::Relaxed),
-    )
+    bounded_probe_pool().map_or((0, 0, 0, 0), |pool| {
+        let snapshot = pool.work_snapshot();
+        (
+            snapshot.active,
+            snapshot.queued,
+            snapshot.peak_active,
+            snapshot.peak_queued,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -398,13 +578,29 @@ fn test_probe_job(
     adapter: Arc<dyn ProviderReadinessAdapter>,
     query: &ProviderReadinessQuery<'_>,
 ) -> ProbeJob {
-    let (reply, _response) = mpsc::sync_channel(1);
-    assert!(try_reserve_queued_probe());
-    ProbeJob {
-        adapter,
-        query: OwnedProviderReadinessQuery::from_borrowed(query),
-        reply,
-    }
+    test_probe_job_with_response(adapter, query).0
+}
+
+#[cfg(test)]
+fn test_probe_job_with_response(
+    adapter: Arc<dyn ProviderReadinessAdapter>,
+    query: &ProviderReadinessQuery<'_>,
+) -> (
+    ProbeJob,
+    mpsc::Receiver<Result<ProviderReadinessEvidence, ReadinessRefusal>>,
+) {
+    let (reply, response) = mpsc::sync_channel(1);
+    let counters = Arc::new(ProbeWorkCounters::default());
+    assert!(try_reserve_queued_probe(&counters));
+    (
+        ProbeJob {
+            adapter,
+            query: OwnedProviderReadinessQuery::from_borrowed(query),
+            reply,
+            counters,
+        },
+        response,
+    )
 }
 
 struct BoundedProviderReadinessAdapter {

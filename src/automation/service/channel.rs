@@ -6,6 +6,108 @@ use std::{
 
 use crate::automation::contracts::CallerSubject;
 
+pub(super) const MAX_ACCEPTS_PER_CYCLE: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct RequestDeadline {
+    at: Instant,
+}
+
+impl RequestDeadline {
+    pub(super) const fn at(at: Instant) -> Self {
+        Self { at }
+    }
+
+    pub(super) fn run_if_current<T>(self, now: Instant, effect: impl FnOnce() -> T) -> Option<T> {
+        (now < self.at).then(effect)
+    }
+
+    pub(super) const fn instant(self) -> Instant {
+        self.at
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LoopWork {
+    Pending,
+    Accept,
+    None,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum DispatchDecision<T, E> {
+    Respond(T),
+    Close,
+    Fatal(E),
+}
+
+pub(super) fn decide_dispatch<T, E>(
+    deadline_vetoed: bool,
+    deadline: RequestDeadline,
+    now: Instant,
+    result: Result<T, E>,
+) -> DispatchDecision<T, E> {
+    if deadline_vetoed {
+        return DispatchDecision::Close;
+    }
+    match result {
+        Err(error) => DispatchDecision::Fatal(error),
+        Ok(_) if now >= deadline.instant() => DispatchDecision::Close,
+        Ok(response) => DispatchDecision::Respond(response),
+    }
+}
+
+pub(super) struct ConnectionLoopBudget {
+    once: bool,
+    accepted: bool,
+    terminal: bool,
+}
+
+impl ConnectionLoopBudget {
+    pub(super) const fn new(once: bool) -> Self {
+        Self {
+            once,
+            accepted: false,
+            terminal: false,
+        }
+    }
+
+    pub(super) const fn accept_limit(&self) -> usize {
+        if self.once {
+            if self.accepted { 0 } else { 1 }
+        } else {
+            MAX_ACCEPTS_PER_CYCLE
+        }
+    }
+
+    pub(super) fn record_accepted(&mut self) {
+        self.accepted = true;
+    }
+
+    pub(super) fn record_terminal(&mut self) {
+        if self.accepted {
+            self.terminal = true;
+        }
+    }
+
+    pub(super) const fn should_exit(&self) -> bool {
+        self.once && self.terminal
+    }
+
+    pub(super) const fn work_order(
+        &self,
+        pending_ready: bool,
+        listener_ready: bool,
+    ) -> [LoopWork; 2] {
+        match (pending_ready, listener_ready && self.accept_limit() > 0) {
+            (true, true) => [LoopWork::Pending, LoopWork::Accept],
+            (true, false) => [LoopWork::Pending, LoopWork::None],
+            (false, true) => [LoopWork::Accept, LoopWork::None],
+            (false, false) => [LoopWork::None, LoopWork::None],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReadOutcome {
     WouldBlock,
@@ -73,6 +175,15 @@ impl OneRecordState {
         }
     }
 
+    pub(super) fn begin_read(&mut self, now: Instant) -> bool {
+        if self.phase == ConnectionPhase::Reading && now < self.deadline {
+            true
+        } else {
+            self.phase = ConnectionPhase::Closed;
+            false
+        }
+    }
+
     pub(super) fn queue_response(&mut self, now: Instant, write_timeout: Duration) {
         if self.phase == ConnectionPhase::Dispatched {
             self.phase = ConnectionPhase::Writing;
@@ -93,6 +204,15 @@ impl OneRecordState {
                 self.phase = ConnectionPhase::Closed;
                 ConnectionAction::Close
             }
+        }
+    }
+
+    pub(super) fn begin_write(&mut self, now: Instant) -> bool {
+        if self.phase == ConnectionPhase::Writing && now < self.deadline {
+            true
+        } else {
+            self.phase = ConnectionPhase::Closed;
+            false
         }
     }
 
@@ -318,5 +438,100 @@ mod tests {
         drop(other);
         drop(replacement);
         assert_eq!(capacity.active_counts(), (0, 0));
+    }
+
+    #[test]
+    fn request_deadline_prevents_a_late_mutation_and_send() {
+        let start = Instant::now();
+        let deadline = RequestDeadline::at(start + Duration::from_millis(5));
+        let mut mutations = 0;
+        let mut sends = 0;
+
+        assert!(
+            deadline
+                .run_if_current(start + Duration::from_millis(4), || mutations += 1)
+                .is_some()
+        );
+        assert!(
+            deadline
+                .run_if_current(start + Duration::from_millis(5), || mutations += 1)
+                .is_none()
+        );
+        assert!(
+            deadline
+                .run_if_current(start + Duration::from_millis(6), || sends += 1)
+                .is_none()
+        );
+        assert_eq!(mutations, 1);
+        assert_eq!(sends, 0);
+    }
+
+    #[test]
+    fn coincident_fatal_dispatch_error_is_never_masked_by_clock_expiry() {
+        let deadline = RequestDeadline::at(Instant::now());
+        assert_eq!(
+            decide_dispatch::<(), _>(false, deadline, Instant::now(), Err("database unavailable"),),
+            DispatchDecision::Fatal("database unavailable")
+        );
+        assert_eq!(
+            decide_dispatch::<(), _>(true, deadline, Instant::now(), Err("commit hook refusal"),),
+            DispatchDecision::Close
+        );
+    }
+
+    #[test]
+    fn only_successful_late_dispatches_are_silently_closed() {
+        let now = Instant::now();
+        let deadline = RequestDeadline::at(now);
+        assert_eq!(
+            decide_dispatch(false, deadline, now, Ok::<_, ()>(vec![1_u8])),
+            DispatchDecision::Close
+        );
+        let future = RequestDeadline::at(now + Duration::from_secs(1));
+        assert_eq!(
+            decide_dispatch(false, future, now, Ok::<_, ()>(vec![1_u8])),
+            DispatchDecision::Respond(vec![1_u8])
+        );
+    }
+
+    #[test]
+    fn expired_connection_is_rejected_before_read_or_write_effects() {
+        let start = Instant::now();
+        let mut reading = OneRecordState::accepted(start, Duration::from_millis(5));
+        assert!(!reading.begin_read(start + Duration::from_millis(5)));
+
+        let mut writing = OneRecordState::accepted(start, Duration::from_millis(10));
+        assert!(writing.begin_read(start));
+        assert_eq!(
+            writing.on_read(start, ReadOutcome::Record),
+            ConnectionAction::Dispatch
+        );
+        writing.queue_response(start, Duration::from_millis(5));
+        assert!(!writing.begin_write(start + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn once_budget_accepts_exactly_one_os_connection_and_waits_for_its_terminal_outcome() {
+        let mut budget = ConnectionLoopBudget::new(true);
+        assert_eq!(budget.accept_limit(), 1);
+        budget.record_accepted();
+        assert_eq!(budget.accept_limit(), 0);
+        assert!(!budget.should_exit());
+        budget.record_terminal();
+        assert!(budget.should_exit());
+    }
+
+    #[test]
+    fn ordinary_cycle_caps_accept_work_and_prioritizes_pending_connections() {
+        let budget = ConnectionLoopBudget::new(false);
+        assert_eq!(budget.accept_limit(), MAX_ACCEPTS_PER_CYCLE);
+        assert_eq!(
+            budget.work_order(true, true),
+            [LoopWork::Pending, LoopWork::Accept]
+        );
+        assert_eq!(
+            budget.work_order(false, true),
+            [LoopWork::Accept, LoopWork::None]
+        );
     }
 }

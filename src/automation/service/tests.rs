@@ -102,6 +102,12 @@ fn database_unavailability_and_integrity_failure_are_loop_fatal() {
     assert!(super::AutomationService::fatal_channel_error(
         ServiceError::Store(crate::automation::store::StoreError::IntegrityCheckFailed)
     ));
+    assert!(super::AutomationService::fatal_channel_error(
+        ServiceError::Store(crate::automation::store::StoreError::UnsafeStorage)
+    ));
+    assert!(super::AutomationService::fatal_channel_error(
+        ServiceError::Store(crate::automation::store::StoreError::EntropyUnavailable)
+    ));
 }
 
 #[test]

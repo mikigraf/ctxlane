@@ -13,6 +13,21 @@ fn correlation_id(value: &str) -> ClientRequestId {
     ClientRequestId::parse(value.to_owned()).unwrap_or_else(|_| panic!("correlation id"))
 }
 
+#[test]
+fn fatal_execution_store_errors_preserve_the_original_classification() {
+    for error in [
+        crate::automation::store::StoreError::DatabaseUnavailable,
+        crate::automation::store::StoreError::UnsafeStorage,
+        crate::automation::store::StoreError::IntegrityCheckFailed,
+    ] {
+        assert_eq!(execution_store_error(error), ServiceError::Store(error));
+    }
+    assert_eq!(
+        execution_store_error(crate::automation::store::StoreError::ConcurrentMutation),
+        ServiceError::InvalidRequest
+    );
+}
+
 fn encoded_result(request_id: &str, already_journaled: bool) -> Vec<u8> {
     serde_json::to_vec(&execution_result_wire(request_id, already_journaled))
         .unwrap_or_else(|_| panic!("result"))

@@ -412,6 +412,22 @@ impl RecoveringStore {
 }
 
 impl ReadyStore {
+    pub(crate) fn install_request_deadline(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<super::RequestDeadlineGuard, StoreError> {
+        super::request_deadline::install(&self.core.connection, deadline)
+            .map_err(|_| StoreError::DatabaseUnavailable)
+    }
+
+    pub(crate) fn clear_request_deadline(
+        &self,
+        guard: &super::RequestDeadlineGuard,
+    ) -> Result<bool, StoreError> {
+        super::request_deadline::clear(&self.core.connection, guard)
+            .map_err(|_| StoreError::DatabaseUnavailable)
+    }
+
     pub(crate) fn publish_service_lock_record(&mut self, record: &[u8]) -> Result<(), StoreError> {
         if record.is_empty() || record.len() > 512 {
             return Err(StoreError::InvalidRequest);

@@ -356,6 +356,9 @@ pub(super) fn refusal_for_service(
     ) {
         Ok(inspection) => inspection,
         Err(error) => {
+            if AutomationService::fatal_channel_error(ServiceError::Store(error)) {
+                return Err(ServiceError::Store(error));
+            }
             return Ok(error.inspect_automation_error(None, &request.lease_id).code);
         }
     };
@@ -370,7 +373,7 @@ pub(super) fn refusal_for_service(
         return Ok(AutomationErrorCode::IsolationUnproven);
     }
 
-    let Ok(readiness) = service.evaluate_profile_readiness(
+    let readiness = match service.evaluate_profile_readiness(
         message.subject(),
         message.host_identity(),
         &inspection.profile_uid,
@@ -380,8 +383,10 @@ pub(super) fn refusal_for_service(
         crate::automation::contracts::ProbeTimeoutMilliseconds::from_value(5_000)
             .map_err(|_| ServiceError::InvalidRequest)?,
         now.wall(),
-    ) else {
-        return Ok(AutomationErrorCode::ProfileNotReady);
+    ) {
+        Ok(readiness) => readiness,
+        Err(error) if AutomationService::fatal_channel_error(error) => return Err(error),
+        Err(_) => return Ok(AutomationErrorCode::ProfileNotReady),
     };
     if !readiness.ready {
         return Ok(
@@ -408,7 +413,7 @@ fn execution_store_error(error: crate::automation::store::StoreError) -> Service
         }
         crate::automation::store::StoreError::InvalidTransition
         | crate::automation::store::StoreError::ConcurrentMutation => ServiceError::InvalidRequest,
-        _ => ServiceError::StoreFailed,
+        error => ServiceError::Store(error),
     }
 }
 

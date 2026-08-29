@@ -85,6 +85,10 @@ mod recovery_failure_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod recovery_mutation;
 mod recovery_types;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod request_deadline;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use request_deadline::RequestDeadlineGuard;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod retained_history_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

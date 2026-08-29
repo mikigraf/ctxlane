@@ -9,8 +9,8 @@ use std::{
 
 #[cfg(target_os = "linux")]
 use super::channel::{
-    ConnectionAction, ConnectionCapacity, ConnectionPermit, OneRecordState, ReadOutcome,
-    WriteOutcome,
+    ConnectionAction, ConnectionCapacity, ConnectionLoopBudget, ConnectionPermit, DispatchDecision,
+    OneRecordState, ReadOutcome, RequestDeadline, WriteOutcome, decide_dispatch,
 };
 #[cfg(target_os = "linux")]
 use super::supervisor::{
@@ -133,6 +133,7 @@ struct LinuxServiceRuntime {
     generation: ServiceClockGeneration,
     pending: Vec<PendingConnection>,
     capacity: ConnectionCapacity,
+    loop_budget: ConnectionLoopBudget,
 }
 
 #[cfg(target_os = "linux")]
@@ -145,7 +146,11 @@ struct PendingConnection {
 
 #[cfg(target_os = "linux")]
 impl LinuxServiceRuntime {
-    fn open(paths: &AppPaths, installation_uid: &InstallationUid) -> Result<Self, ServiceError> {
+    fn open(
+        paths: &AppPaths,
+        installation_uid: &InstallationUid,
+        once: bool,
+    ) -> Result<Self, ServiceError> {
         // Authority and boot evidence are read before opening the lease store
         // or publishing a socket. The listener remains the final
         // message-scoped authentication gate.
@@ -202,6 +207,7 @@ impl LinuxServiceRuntime {
                 limits.max_connections,
                 limits.max_connections_per_controller,
             ),
+            loop_budget: ConnectionLoopBudget::new(once),
         })
     }
 
@@ -214,16 +220,18 @@ impl LinuxServiceRuntime {
         ))
     }
 
-    fn accept_ready(&mut self, now: Instant) -> Result<usize, ServiceError> {
+    fn accept_ready(&mut self, limit: usize) -> Result<usize, ServiceError> {
         let mut completed = 0;
-        let maximum = usize::from(self.service.authority.service_limits().max_connections);
-        for _ in 0..=maximum {
+        for _ in 0..limit {
             let Some(socket) = self.listener.try_accept()? else {
                 break;
             };
+            self.loop_budget.record_accepted();
+            let now = Instant::now();
             let Some(mut permit) = self.capacity.try_accept() else {
                 drop(socket);
                 completed += 1;
+                self.loop_budget.record_terminal();
                 continue;
             };
             let channel = match crate::automation::attestation::LinuxAuthenticatedChannel::new(
@@ -234,11 +242,13 @@ impl LinuxServiceRuntime {
                 Err(_) => {
                     self.service.record_authentication_failure(now);
                     completed += 1;
+                    self.loop_budget.record_terminal();
                     continue;
                 }
             };
             if permit.authenticate(channel.subject().clone()).is_err() {
                 completed += 1;
+                self.loop_budget.record_terminal();
                 continue;
             }
             let timeout = Duration::from_millis(u64::from(
@@ -255,6 +265,10 @@ impl LinuxServiceRuntime {
             });
         }
         Ok(completed)
+    }
+
+    const fn once_complete(&self) -> bool {
+        self.loop_budget.should_exit()
     }
 
     fn drive_connections(&mut self) -> Result<usize, ServiceError> {
@@ -296,35 +310,80 @@ impl LinuxServiceRuntime {
         let ready: Vec<_> = polls[1..].iter().map(PollFd::revents).collect();
         drop(polls);
 
-        let mut completed = if listener_ready {
-            self.accept_ready(Instant::now())?
-        } else {
-            0
-        };
-        // Sample after the potentially blocking poll so authorization and
-        // durable transitions never use a pre-wait wall/monotonic value.
-        let dispatch_clock = self.sample_clock()?;
-        let now = Instant::now();
+        // Existing authenticated work is always serviced before new accepts.
+        // The listener is drained only after every ready/expired pending entry
+        // has had its bounded turn below.
+        let mut completed = 0;
         let mut index = ready.len();
         while index > 0 {
             index -= 1;
             let events = ready[index];
             let pending = &mut self.pending[index];
             let close = if pending.response.is_none() {
-                if events.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP)
-                    || now >= pending.state.deadline()
-                {
+                let before_read = Instant::now();
+                if !pending.state.begin_read(before_read) {
+                    true
+                } else if events.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP) {
                     let outcome = match pending.channel.receive_message(&self.service.authority) {
                         Ok(message) => {
-                            let response = self
-                                .service
-                                .response_for_authenticated_message(&message, &dispatch_clock)?;
-                            drop(message);
-                            if response.is_empty() {
+                            let after_receive = Instant::now();
+                            if pending.state.on_read(after_receive, ReadOutcome::Record)
+                                != ConnectionAction::Dispatch
+                            {
+                                drop(message);
                                 ReadOutcome::Malformed
                             } else {
-                                pending.response = Some(response);
-                                ReadOutcome::Record
+                                let request_deadline =
+                                    RequestDeadline::at(pending.state.deadline());
+                                let deadline_guard = self
+                                    .service
+                                    .install_request_deadline(request_deadline.instant())?;
+                                let dispatch_clock = sample_wall().map(|wall| {
+                                    ClockSample::new(
+                                        wall,
+                                        MonotonicMoment::from_duration_since_epoch(
+                                            self.epoch.elapsed(),
+                                        ),
+                                        self.generation,
+                                    )
+                                });
+                                let response = match dispatch_clock {
+                                    Ok(clock) => self
+                                        .service
+                                        .response_for_authenticated_message(&message, &clock),
+                                    Err(error) => Err(error),
+                                };
+                                let deadline_vetoed =
+                                    self.service.clear_request_deadline(&deadline_guard);
+                                drop(message);
+                                let deadline_vetoed = deadline_vetoed?;
+                                let after_dispatch = Instant::now();
+                                match decide_dispatch(
+                                    deadline_vetoed,
+                                    request_deadline,
+                                    after_dispatch,
+                                    response,
+                                ) {
+                                    DispatchDecision::Close => ReadOutcome::Malformed,
+                                    DispatchDecision::Fatal(error) => return Err(error),
+                                    DispatchDecision::Respond(response) => {
+                                        if response.is_empty() {
+                                            ReadOutcome::Malformed
+                                        } else {
+                                            pending.response = Some(response);
+                                            pending.state.queue_response(
+                                                after_dispatch,
+                                                Duration::from_millis(u64::from(
+                                                    self.service
+                                                        .authority
+                                                        .service_limits()
+                                                        .write_timeout_milliseconds,
+                                                )),
+                                            );
+                                            ReadOutcome::Record
+                                        }
+                                    }
+                                }
                             }
                         }
                         Err(crate::automation::attestation::ChannelIoError::WouldBlock) => {
@@ -337,51 +396,49 @@ impl LinuxServiceRuntime {
                             ReadOutcome::Malformed
                         }
                     };
-                    match pending.state.on_read(now, outcome) {
-                        ConnectionAction::Dispatch => {
-                            pending.state.queue_response(
-                                now,
-                                Duration::from_millis(u64::from(
-                                    self.service
-                                        .authority
-                                        .service_limits()
-                                        .write_timeout_milliseconds,
-                                )),
-                            );
-                            false
-                        }
-                        ConnectionAction::Close => true,
-                        ConnectionAction::WaitReadable => false,
-                        ConnectionAction::WaitWritable => true,
+                    match outcome {
+                        ReadOutcome::Record => false,
+                        _ => match pending.state.on_read(Instant::now(), outcome) {
+                            ConnectionAction::Close => true,
+                            ConnectionAction::WaitReadable => false,
+                            ConnectionAction::Dispatch | ConnectionAction::WaitWritable => true,
+                        },
                     }
                 } else {
                     false
                 }
-            } else if events.intersects(PollFlags::OUT | PollFlags::ERR | PollFlags::HUP)
-                || now >= pending.state.deadline()
-            {
-                let response = pending.response.as_deref().unwrap_or_default();
-                let outcome = match pending
-                    .channel
-                    .send_message(&self.service.authority, response)
-                {
-                    Ok(()) => WriteOutcome::Sent,
-                    Err(crate::automation::attestation::ChannelIoError::WouldBlock) => {
-                        WriteOutcome::WouldBlock
-                    }
-                    Err(_) => WriteOutcome::Failed,
-                };
-                matches!(
-                    pending.state.on_write(now, outcome),
-                    ConnectionAction::Close
-                )
             } else {
-                false
+                let before_write = Instant::now();
+                if !pending.state.begin_write(before_write) {
+                    true
+                } else if events.intersects(PollFlags::OUT | PollFlags::ERR | PollFlags::HUP) {
+                    let response = pending.response.as_deref().unwrap_or_default();
+                    let outcome = match pending
+                        .channel
+                        .send_message(&self.service.authority, response)
+                    {
+                        Ok(()) => WriteOutcome::Sent,
+                        Err(crate::automation::attestation::ChannelIoError::WouldBlock) => {
+                            WriteOutcome::WouldBlock
+                        }
+                        Err(_) => WriteOutcome::Failed,
+                    };
+                    matches!(
+                        pending.state.on_write(Instant::now(), outcome),
+                        ConnectionAction::Close
+                    )
+                } else {
+                    false
+                }
             };
             if close {
                 self.pending.swap_remove(index);
                 completed += 1;
+                self.loop_budget.record_terminal();
             }
+        }
+        if listener_ready {
+            completed += self.accept_ready(self.loop_budget.accept_limit())?;
         }
         Ok(completed)
     }
@@ -586,13 +643,37 @@ fn finalize_draining_runtime(
     supervisor
         .finalize(|| {
             let clock = runtime.sample_clock()?;
-            runtime.service.finish_held_fixed_harnesses(&clock)
+            runtime.service.finish_held_fixed_harnesses(&clock)?;
+            if crate::automation::profile_readiness::shutdown_bounded_probe_pool(
+                Duration::from_millis(50),
+            ) {
+                Ok(())
+            } else {
+                Err(ServiceError::StoreFailed)
+            }
         })
         .map(|_| ())
         .map_err(|error| match error {
             FinalizationError::NotDraining => ServiceError::InvalidRequest,
             FinalizationError::Failed(error) => error,
         })
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_after_runtime_failure(
+    runtime: &mut LinuxServiceRuntime,
+    supervisor: &mut ServiceSupervisor,
+    primary: ServiceError,
+    finalization_already_attempted: bool,
+) -> ServiceError {
+    let _ = supervisor.request_drain(DrainTrigger::InternalFailure);
+    if finalization_already_attempted {
+        return primary;
+    }
+    match finalize_draining_runtime(runtime, supervisor) {
+        Ok(()) => primary,
+        Err(finalization) => ServiceError::with_finalization_failure(primary, finalization),
+    }
 }
 
 pub(crate) fn start_service(
@@ -608,15 +689,49 @@ pub(crate) fn start_service(
         // callback only flips an atomic bit; all listener/store cleanup remains
         // in this loop, where the existing fail-closed ordering is preserved.
         let _signal_registration = signal_hook.register().map_err(supervisor_error)?;
-        let mut runtime = LinuxServiceRuntime::open(paths, installation_uid)?;
-        supervisor.mark_ready().map_err(supervisor_error)?;
+        let mut runtime = LinuxServiceRuntime::open(paths, installation_uid, once)?;
+        if let Err(error) = supervisor.mark_ready().map_err(supervisor_error) {
+            return Err(terminate_after_runtime_failure(
+                &mut runtime,
+                &mut supervisor,
+                error,
+                false,
+            ));
+        }
         loop {
-            let clock = runtime.sample_clock()?;
-            runtime.service.reap_exited_fixed_harnesses(&clock)?;
+            let clock = match runtime.sample_clock() {
+                Ok(clock) => clock,
+                Err(error) => {
+                    return Err(terminate_after_runtime_failure(
+                        &mut runtime,
+                        &mut supervisor,
+                        error,
+                        false,
+                    ));
+                }
+            };
+            if let Err(error) = runtime.service.reap_exited_fixed_harnesses(&clock) {
+                return Err(terminate_after_runtime_failure(
+                    &mut runtime,
+                    &mut supervisor,
+                    error,
+                    false,
+                ));
+            }
 
             // Validate the marker before consulting the signal bit, matching
             // the pre-supervisor stop-marker behavior when both requests race.
-            let stop_marker = validate_stop_marker(&paths.automation_stop_request())?;
+            let stop_marker = match validate_stop_marker(&paths.automation_stop_request()) {
+                Ok(marker) => marker,
+                Err(error) => {
+                    return Err(terminate_after_runtime_failure(
+                        &mut runtime,
+                        &mut supervisor,
+                        error,
+                        false,
+                    ));
+                }
+            };
             let drain_trigger = if stop_marker.is_some() {
                 Some(DrainTrigger::StopMarker)
             } else if signal_hook.take_request() {
@@ -629,35 +744,79 @@ pub(crate) fn start_service(
             }
 
             if supervisor.state() == SupervisorState::Draining {
-                finalize_draining_runtime(&mut runtime, &mut supervisor)?;
+                if let Err(error) = finalize_draining_runtime(&mut runtime, &mut supervisor) {
+                    return Err(terminate_after_runtime_failure(
+                        &mut runtime,
+                        &mut supervisor,
+                        error,
+                        true,
+                    ));
+                }
                 if supervisor.drain_trigger() == Some(DrainTrigger::StopMarker) {
-                    let marker = stop_marker.ok_or(ServiceError::InvalidRequest)?;
-                    remove_stop_marker(&paths.automation_stop_request(), marker)?;
+                    let Some(marker) = stop_marker else {
+                        return Err(terminate_after_runtime_failure(
+                            &mut runtime,
+                            &mut supervisor,
+                            ServiceError::InvalidRequest,
+                            true,
+                        ));
+                    };
+                    if let Err(error) = remove_stop_marker(&paths.automation_stop_request(), marker)
+                    {
+                        return Err(terminate_after_runtime_failure(
+                            &mut runtime,
+                            &mut supervisor,
+                            error,
+                            true,
+                        ));
+                    }
                 }
                 return Ok(());
             }
 
             match runtime.drive_connections() {
-                Ok(completed) if completed > 0 => {
-                    if once {
-                        // `once` is a normal bounded completion rather than an
-                        // external drain trigger. Preserve its existing
-                        // finalization and return semantics exactly.
-                        let final_clock = runtime.sample_clock()?;
-                        runtime.service.finish_held_fixed_harnesses(&final_clock)?;
-                        return Ok(());
+                Ok(_) if runtime.once_complete() => {
+                    // Once mode owns exactly one accepted OS connection and
+                    // exits after that connection reaches any terminal outcome.
+                    let final_clock = match runtime.sample_clock() {
+                        Ok(clock) => clock,
+                        Err(error) => {
+                            return Err(terminate_after_runtime_failure(
+                                &mut runtime,
+                                &mut supervisor,
+                                error,
+                                false,
+                            ));
+                        }
+                    };
+                    if let Err(error) = runtime.service.finish_held_fixed_harnesses(&final_clock) {
+                        return Err(terminate_after_runtime_failure(
+                            &mut runtime,
+                            &mut supervisor,
+                            error,
+                            true,
+                        ));
                     }
+                    if !crate::automation::profile_readiness::shutdown_bounded_probe_pool(
+                        Duration::from_millis(50),
+                    ) {
+                        return Err(terminate_after_runtime_failure(
+                            &mut runtime,
+                            &mut supervisor,
+                            ServiceError::StoreFailed,
+                            true,
+                        ));
+                    }
+                    return Ok(());
                 }
                 Ok(_) => {}
                 Err(primary) => {
-                    let _ = supervisor.request_drain(DrainTrigger::InternalFailure);
-                    return match finalize_draining_runtime(&mut runtime, &mut supervisor) {
-                        Ok(()) => Err(primary),
-                        Err(finalization) => Err(ServiceError::with_finalization_failure(
-                            primary,
-                            finalization,
-                        )),
-                    };
+                    return Err(terminate_after_runtime_failure(
+                        &mut runtime,
+                        &mut supervisor,
+                        primary,
+                        false,
+                    ));
                 }
             }
         }
@@ -684,19 +843,26 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
         let effective_uid = rustix::process::geteuid().as_raw();
         let socket_metadata = fs::symlink_metadata(&socket_path);
         let lock_metadata = fs::symlink_metadata(&lock_path);
-        let Ok(lock_metadata) = lock_metadata else {
-            return Ok(
-                if matches!(&socket_metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-                {
-                    ServiceLifecycleStatus::Stopped
-                } else {
-                    ServiceLifecycleStatus::Unsafe
-                },
-            );
+        let lock_metadata = match lock_metadata {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(match socket_metadata {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        ServiceLifecycleStatus::Stopped
+                    }
+                    _ => ServiceLifecycleStatus::Unsafe,
+                });
+            }
+            Err(_) => return Ok(ServiceLifecycleStatus::Unsafe),
         };
-        if !lock_metadata.is_file()
+        if crate::config::validate_secure_directory(&paths.automation_state_dir()).is_err() {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
+        if crate::config::validate_sensitive_file(&lock_path).is_err()
+            || !lock_metadata.is_file()
             || lock_metadata.uid() != effective_uid
             || (lock_metadata.mode() & 0o7777) != 0o600
+            || lock_metadata.nlink() != 1
         {
             return Ok(ServiceLifecycleStatus::Unsafe);
         }
@@ -719,18 +885,24 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
         if (opened.dev(), opened.ino()) != (lock_metadata.dev(), lock_metadata.ino()) {
             return Ok(ServiceLifecycleStatus::Unsafe);
         }
+        use std::io::Read;
+        let mut record = String::new();
+        if (&mut file).take(513).read_to_string(&mut record).is_err() || record.len() > 512 {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
+        let Some(owner) = parse_service_lock_record(&record) else {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        };
         match file.try_lock() {
             Err(fs::TryLockError::WouldBlock) => {}
             Ok(()) => {
                 let _ = file.unlock();
-                return Ok(
-                    if matches!(&socket_metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-                    {
+                return Ok(match socket_metadata {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         ServiceLifecycleStatus::Stopped
-                    } else {
-                        ServiceLifecycleStatus::Unsafe
-                    },
-                );
+                    }
+                    _ => ServiceLifecycleStatus::Unsafe,
+                });
             }
             Err(_) => return Ok(ServiceLifecycleStatus::Unsafe),
         }
@@ -740,17 +912,10 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
         if !socket_metadata.file_type().is_socket()
             || socket_metadata.uid() != effective_uid
             || (socket_metadata.mode() & 0o7777) != 0o600
+            || socket_metadata.nlink() != 1
         {
             return Ok(ServiceLifecycleStatus::Unsafe);
         }
-        use std::io::Read;
-        let mut record = String::new();
-        if (&mut file).take(513).read_to_string(&mut record).is_err() || record.len() > 512 {
-            return Ok(ServiceLifecycleStatus::Unsafe);
-        }
-        let Some(owner) = parse_service_lock_record(&record) else {
-            return Ok(ServiceLifecycleStatus::Unsafe);
-        };
         if owner.socket_identity != (socket_metadata.dev(), socket_metadata.ino())
             || read_boot_id().ok().as_deref() != Some(owner.boot_id.as_str())
             || read_process_start_time(owner.pid).ok() != Some(owner.process_start)
@@ -767,9 +932,11 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
         if !final_lock.is_file()
             || final_lock.uid() != effective_uid
             || (final_lock.mode() & 0o7777) != 0o600
+            || final_lock.nlink() != 1
             || !final_socket.file_type().is_socket()
             || final_socket.uid() != effective_uid
             || (final_socket.mode() & 0o7777) != 0o600
+            || final_socket.nlink() != 1
             || (final_socket.dev(), final_socket.ino()) != owner.socket_identity
             || (final_lock.dev(), final_lock.ino()) != (opened.dev(), opened.ino())
             || lock_holder_pid(&final_lock) != Some(owner.pid)
@@ -1094,8 +1261,14 @@ mod tests {
         drop(listener);
         assert_eq!(
             service_status(&paths),
+            Ok(ServiceLifecycleStatus::Unsafe),
+            "an empty replacement lock is not a canonical persistent record"
+        );
+        fs::write(paths.automation_service_lock(), record.as_bytes()).expect("canonical record");
+        assert_eq!(
+            service_status(&paths),
             Ok(ServiceLifecycleStatus::Stopped),
-            "a persistent unlocked lock with no socket is stopped"
+            "a canonical persistent unlocked lock with no socket is stopped"
         );
     }
 }
