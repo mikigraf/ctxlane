@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 
 #[cfg(target_os = "linux")]
-use std::{os::fd::OwnedFd, path::Path};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -493,42 +493,29 @@ pub(super) fn request_local(path: &Path, payload: &[u8]) -> Result<Vec<u8>, Serv
     let expected_request_id = request_id_from_payload(payload)?;
     let expected_socket = crate::automation::mcp_stdio::snapshot_service_socket(path)
         .map_err(|_| ServiceError::InvalidRequest)?;
-    let socket: OwnedFd = rustix::net::socket_with(
-        rustix::net::AddressFamily::UNIX,
-        rustix::net::SocketType::SEQPACKET,
-        rustix::net::SocketFlags::CLOEXEC,
-        None,
+    let socket = crate::automation::local_transport::connect(
+        path,
+        crate::automation::local_transport::CLIENT_IO_TIMEOUT,
     )
     .map_err(|_| ServiceError::CallerUnauthenticated)?;
-    let address =
-        rustix::net::SocketAddrUnix::new(path).map_err(|_| ServiceError::InvalidRequest)?;
-    rustix::net::connect(&socket, &address).map_err(|_| ServiceError::CallerUnauthenticated)?;
     if crate::automation::mcp_stdio::snapshot_service_socket(path)
         .map_err(|_| ServiceError::CallerUnauthenticated)?
         != expected_socket
     {
         return Err(ServiceError::CallerUnauthenticated);
     }
-    let sent = nix::sys::socket::send(
-        std::os::fd::AsRawFd::as_raw_fd(&socket),
+    crate::automation::local_transport::send(
+        &socket,
         payload,
-        nix::sys::socket::MsgFlags::MSG_NOSIGNAL,
+        crate::automation::local_transport::CLIENT_IO_TIMEOUT,
     )
     .map_err(|_| ServiceError::CallerUnauthenticated)?;
-    if sent != payload.len() {
-        return Err(ServiceError::CallerUnauthenticated);
-    }
-    let mut response = vec![0_u8; crate::automation::mcp::MAX_RECORD_BYTES + 1];
-    let received = nix::sys::socket::recv(
-        std::os::fd::AsRawFd::as_raw_fd(&socket),
-        &mut response,
-        nix::sys::socket::MsgFlags::empty(),
+    let response = crate::automation::local_transport::receive(
+        &socket,
+        crate::automation::mcp::MAX_RECORD_BYTES,
+        crate::automation::local_transport::CLIENT_IO_TIMEOUT,
     )
     .map_err(|_| ServiceError::StoreFailed)?;
-    if received == 0 || received > crate::automation::mcp::MAX_RECORD_BYTES {
-        return Err(ServiceError::StoreFailed);
-    }
-    response.truncate(received);
     ensure_correlated_response(&expected_request_id, &response)?;
     Ok(response)
 }

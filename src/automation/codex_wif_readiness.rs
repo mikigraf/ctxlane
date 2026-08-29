@@ -128,6 +128,7 @@ impl ProviderReadinessAdapter for CodexWifReadinessAdapter {
         &self,
         query: &ProviderReadinessQuery<'_>,
     ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+        query.deadline.check()?;
         if query.profile_uid != &self.profile_uid || query.profile_ref != &self.profile_ref {
             return Err(ReadinessRefusal::ProfileNotFound);
         }
@@ -160,6 +161,7 @@ impl ProviderReadinessAdapter for CodexWifReadinessAdapter {
         // authentication or native Codex qualification.
         crate::config::validate_sensitive_file(&self.identity_token_file)
             .map_err(|_| ReadinessRefusal::InvalidMetadata)?;
+        query.deadline.check()?;
         let now = unix_timestamp(query.now)?;
         let principal_ref: PrincipalRef = self
             .expected_principal
@@ -219,6 +221,7 @@ impl ProviderReadinessAdapter for CodexWifReadinessAdapter {
             }
             Err(_) => self.unavailable_evidence()?,
         };
+        query.deadline.check()?;
         Ok(evidence)
     }
 }

@@ -11,6 +11,8 @@ pub(crate) mod authority;
 // The MCP tool registry is served only through the explicit authenticated
 // service boundary; it never becomes a standalone unauthenticated authority.
 pub(crate) mod json;
+#[cfg(target_os = "linux")]
+pub(crate) mod local_transport;
 #[allow(dead_code)]
 pub(crate) mod mcp;
 pub(crate) mod mcp_stdio;

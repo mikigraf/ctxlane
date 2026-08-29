@@ -31,6 +31,54 @@ pub(crate) enum ServiceError {
     CallerUnauthenticated,
     #[error("this platform does not support the automation service")]
     UnsupportedPlatform,
+    #[error(
+        "service failed and fixed-harness finalization also failed: primary={primary:?}, finalization={finalization:?}"
+    )]
+    FatalDrainFailed {
+        primary: ServiceFailureCause,
+        finalization: ServiceFailureCause,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ServiceFailureCause {
+    InvalidPayload,
+    ProofInvalid,
+    AuthorizationInvalid,
+    InvalidRequest,
+    RateLimited,
+    StoreFailed,
+    Store(StoreError),
+    LifecycleMutationUnavailable,
+    CallerUnauthenticated,
+    UnsupportedPlatform,
+}
+
+impl From<ServiceError> for ServiceFailureCause {
+    fn from(error: ServiceError) -> Self {
+        match error {
+            ServiceError::InvalidPayload => Self::InvalidPayload,
+            ServiceError::ProofInvalid => Self::ProofInvalid,
+            ServiceError::AuthorizationInvalid => Self::AuthorizationInvalid,
+            ServiceError::InvalidRequest => Self::InvalidRequest,
+            ServiceError::RateLimited => Self::RateLimited,
+            ServiceError::StoreFailed => Self::StoreFailed,
+            ServiceError::Store(error) => Self::Store(error),
+            ServiceError::LifecycleMutationUnavailable => Self::LifecycleMutationUnavailable,
+            ServiceError::CallerUnauthenticated => Self::CallerUnauthenticated,
+            ServiceError::UnsupportedPlatform => Self::UnsupportedPlatform,
+            ServiceError::FatalDrainFailed { primary, .. } => primary,
+        }
+    }
+}
+
+impl ServiceError {
+    pub(crate) fn with_finalization_failure(primary: Self, finalization: Self) -> Self {
+        Self::FatalDrainFailed {
+            primary: primary.into(),
+            finalization: finalization.into(),
+        }
+    }
 }
 
 impl From<ProofError> for ServiceError {
@@ -72,6 +120,7 @@ impl ServiceError {
             // ID, so keep this boundary explicitly closed rather than exposing
             // a non-idempotent terminal mutator through MCP.
             Self::UnsupportedPlatform => AutomationErrorCode::UnsupportedPlatform,
+            Self::FatalDrainFailed { .. } => AutomationErrorCode::StoreUnavailable,
         };
 
         AutomationError {
@@ -198,5 +247,20 @@ mod tests {
             ServiceError::RateLimited.automation_error(AutomationOperation::ProfileReadiness, None);
         assert_eq!(projected.code, AutomationErrorCode::RateLimited);
         assert!(projected.validate().is_ok());
+    }
+
+    #[test]
+    fn fatal_drain_failure_preserves_both_store_causes() {
+        let combined = ServiceError::with_finalization_failure(
+            ServiceError::Store(StoreError::DatabaseUnavailable),
+            ServiceError::Store(StoreError::IntegrityCheckFailed),
+        );
+        assert_eq!(
+            combined,
+            ServiceError::FatalDrainFailed {
+                primary: ServiceFailureCause::Store(StoreError::DatabaseUnavailable),
+                finalization: ServiceFailureCause::Store(StoreError::IntegrityCheckFailed),
+            }
+        );
     }
 }

@@ -22,7 +22,7 @@ use super::{AttestationError, AuthenticatedCaller};
 mod channel;
 #[path = "linux_snapshot.rs"]
 mod snapshot;
-pub(crate) use channel::LinuxAuthenticatedChannel;
+pub(crate) use channel::{ChannelIoError, LinuxAuthenticatedChannel};
 use snapshot::{ExecutableSnapshot, attestation_binding, matches_retained_executable};
 
 const MAX_PROC_TEXT_BYTES: u64 = 65_536;

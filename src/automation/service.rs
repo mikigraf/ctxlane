@@ -1,5 +1,6 @@
 //! Sealed service for authenticated automation lease requests with store integration.
 mod activation;
+mod channel;
 mod error;
 mod execution;
 mod mcp;
@@ -19,7 +20,7 @@ use self::activation::{
 pub(crate) use self::error::ServiceError;
 pub(crate) use self::observability::ServiceObservabilitySnapshot;
 use self::rate_limit::{RateLimitKind, ServiceRateLimiter};
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 use self::runtime::{LinuxServiceListener, service_socket_accepting, validate_stop_marker};
 #[cfg(target_os = "linux")]
 pub(crate) use self::runtime::{request_service_stop, service_status, start_service};
@@ -109,6 +110,22 @@ pub(crate) fn wire_from_lease_acquire_outcome(
     }
 }
 impl AutomationService {
+    fn fatal_channel_error(error: ServiceError) -> bool {
+        match error {
+            ServiceError::StoreFailed => true,
+            ServiceError::Store(error) => !matches!(
+                error,
+                crate::automation::store::StoreError::InvalidRequest
+                    | crate::automation::store::StoreError::IdempotencyConflict
+                    | crate::automation::store::StoreError::InvalidTransition
+                    | crate::automation::store::StoreError::LeaseNotFound
+                    | crate::automation::store::StoreError::ConcurrentMutation
+                    | crate::automation::store::StoreError::RecoveryRequired
+            ),
+            _ => false,
+        }
+    }
+
     pub(crate) fn open(
         paths: &AppPaths,
         installation_uid: &InstallationUid,
@@ -176,7 +193,7 @@ impl AutomationService {
         });
         #[cfg(target_os = "linux")]
         let store = match startup_clock {
-            Some(clock) => recovering.into_ready_with_clock(clock)?,
+            Some(clock) => recovering.into_ready_with_clock(&clock)?,
             None => recovering.into_ready(now)?,
         };
         #[cfg(not(target_os = "linux"))]
@@ -264,6 +281,16 @@ impl AutomationService {
         self.store.service_clock_generation()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_service_lock_record(
+        &mut self,
+        record: &[u8],
+    ) -> Result<(), ServiceError> {
+        self.store
+            .publish_service_lock_record(record)
+            .map_err(ServiceError::from)
+    }
+
     /// Return generation-local, body-free service counters.  This snapshot is
     /// diagnostic only: it carries no lease/request/profile/caller labels and
     /// never participates in authorization or readiness decisions.
@@ -278,6 +305,7 @@ impl AutomationService {
 
     fn allow_controller_rate(
         &mut self,
+        now: Instant,
         kind: RateLimitKind,
         caller: &CallerSubject,
         host: &HostIdentity,
@@ -291,7 +319,7 @@ impl AutomationService {
         else {
             return false;
         };
-        self.rate_limiter.allow(kind, caller, host, limits)
+        self.rate_limiter.allow(now, kind, caller, host, limits)
     }
 
     /// Finalize every fixed fake-harness session retained by this service.
@@ -418,7 +446,8 @@ impl AutomationService {
         // host references.  It runs before any provider adapter or metadata
         // probe, so repeated readiness failures cannot become an ambient
         // provider-access oracle.
-        if !self.allow_controller_rate(RateLimitKind::ReadinessProbe, caller, host) {
+        if !self.allow_controller_rate(Instant::now(), RateLimitKind::ReadinessProbe, caller, host)
+        {
             return Err(ServiceError::RateLimited);
         }
         let config = crate::config::MetadataStore::new(self.paths.clone())
@@ -430,8 +459,8 @@ impl AutomationService {
         // adapter opens it only during this bounded readiness request.  No
         // activation resolver is installed by `open`, so this evidence can
         // never qualify a lease or provider execution.
-        let readiness = if let Some(adapter) = self.readiness_adapter.as_deref() {
-            crate::automation::profile_readiness::evaluate_profile_with_adapter(
+        let readiness = if self.readiness_adapter.is_some() {
+            crate::automation::profile_readiness::evaluate_profile_with_bounded_adapter(
                 &config,
                 &self.authority,
                 caller,
@@ -442,7 +471,11 @@ impl AutomationService {
                 role,
                 timeout,
                 now,
-                adapter,
+                Arc::clone(
+                    self.readiness_adapter
+                        .as_ref()
+                        .ok_or(ServiceError::InvalidRequest)?,
+                ),
             )
         } else {
             let profile = profile_ref
@@ -458,7 +491,7 @@ impl AutomationService {
                 )
             }) {
                 Some(adapter) => {
-                    crate::automation::profile_readiness::evaluate_profile_with_adapter(
+                    crate::automation::profile_readiness::evaluate_profile_with_bounded_adapter(
                         &config,
                         &self.authority,
                         caller,
@@ -469,7 +502,7 @@ impl AutomationService {
                         role,
                         timeout,
                         now,
-                        &adapter,
+                        Arc::new(adapter),
                     )
                 }
                 None => crate::automation::profile_readiness::evaluate_profile(
@@ -489,7 +522,12 @@ impl AutomationService {
         let readiness = readiness.map_err(|_| ServiceError::InvalidRequest)?;
         if readiness.checks.provider_principal_verified.reason_code
             == Some(crate::automation::contracts::ReadinessReasonCode::PrincipalMismatch)
-            && !self.allow_controller_rate(RateLimitKind::PrincipalMismatch, caller, host)
+            && !self.allow_controller_rate(
+                Instant::now(),
+                RateLimitKind::PrincipalMismatch,
+                caller,
+                host,
+            )
         {
             return Err(ServiceError::RateLimited);
         }
@@ -629,6 +667,7 @@ impl AutomationService {
             return Ok(response);
         }
         if !self.allow_controller_rate(
+            Instant::now(),
             RateLimitKind::Acquisition,
             message.subject(),
             message.host_identity(),
@@ -689,100 +728,73 @@ impl AutomationService {
         let client_request_id = parse_request(message.payload())
             .ok()
             .map(|request| request.client_request_id);
-        wire_from_lease_acquire_outcome(
-            self.acquire_response_from_authenticated_message(message, now),
-            client_request_id,
-        )
+        let outcome = self.acquire_response_from_authenticated_message(message, now);
+        if let Err(error) = &outcome
+            && Self::fatal_channel_error(*error)
+        {
+            return Err(*error);
+        }
+        wire_from_lease_acquire_outcome(outcome, client_request_id)
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn try_accept_and_respond(
+    pub(crate) fn response_for_authenticated_message(
         &mut self,
-        listener: &LinuxServiceListener,
+        message: &AuthenticatedMessage<'_>,
         now: &ClockSample,
-    ) -> Result<bool, ServiceError> {
-        match listener.try_accept_authenticated(&self.authority) {
-            Err(ServiceError::CallerUnauthenticated) => {
-                let allowed = self.rate_limiter.allow_global(
-                    RateLimitKind::AuthenticationFailure,
-                    self.authority.failed_authentication_rate(),
-                );
-                self.observability.record_authentication_failure(!allowed);
-                if allowed {
-                    Ok(true)
-                } else {
-                    Err(ServiceError::RateLimited)
-                }
-            }
-            Err(e) => Err(e),
-            Ok(None) => Ok(false),
-            Ok(Some(mut channel)) => {
-                match channel.receive_message(&self.authority) {
-                    Ok(message) => {
-                        let response =
-                            if crate::automation::private_lifecycle::is_private_lifecycle_frame(
-                                message.payload(),
-                            ) {
-                                self.private_lifecycle_wire_from_authenticated_message(
-                                    &message, now,
-                                )
-                                .unwrap_or_default()
-                            } else if execution::is_execution_frame(message.payload()) {
-                                execution::wire_from_authenticated_message(
-                                    self,
-                                    &message,
-                                    message.payload(),
-                                    now,
-                                )
-                                .unwrap_or_else(|error| {
-                                    let request_id = execution::request_id_from_payload(
-                                        message.payload(),
-                                    )
-                                    .ok()
-                                    .and_then(|id| {
-                                        crate::automation::contracts::ClientRequestId::parse(id)
-                                            .ok()
-                                    });
-                                    encode_automation_error(&error.automation_error(
-                                        AutomationOperation::ExecutionStart,
-                                        request_id,
-                                    ))
-                                    .unwrap_or_else(|_| Vec::new())
-                                })
-                            } else if crate::automation::mcp::is_mcp_frame(message.payload()) {
-                                match mcp::mcp_wire_from_authenticated_message(self, &message, now)
-                                {
-                                    Ok(response) => response,
-                                    Err(_) => crate::automation::mcp::handle_service_failure(
-                                        message.payload(),
-                                    ),
-                                }
-                            } else {
-                                // A caller that passed transport authentication can still send a
-                                // malformed or unknown acquisition frame.  Do not let that
-                                // pre-attribution input tear down the service loop: return the
-                                // redacted operation error and keep the authenticated channel
-                                // scoped to this one request.
-                                match self.acquire_wire_from_authenticated_message(&message, now) {
-                                    Ok(response) => response,
-                                    Err(error) => {
-                                        encode_automation_error(&error.automation_error(
-                                            AutomationOperation::LeaseAcquire,
-                                            None,
-                                        ))
-                                        .unwrap_or_default()
-                                    }
-                                }
-                            };
-                        if !response.is_empty() {
-                            let _ = channel.send_message(&self.authority, &response);
-                        }
-                    }
-                    Err(_) => {}
-                }
-                Ok(true)
-            }
+    ) -> Result<Vec<u8>, ServiceError> {
+        if crate::automation::private_lifecycle::is_private_lifecycle_frame(message.payload()) {
+            return match self.private_lifecycle_wire_from_authenticated_message(message, now) {
+                Ok(response) => Ok(response),
+                Err(error) if Self::fatal_channel_error(error) => Err(error),
+                Err(_) => Ok(Vec::new()),
+            };
         }
+        if execution::is_execution_frame(message.payload()) {
+            return match execution::wire_from_authenticated_message(
+                self,
+                message,
+                message.payload(),
+                now,
+            ) {
+                Ok(response) => Ok(response),
+                Err(error) if Self::fatal_channel_error(error) => Err(error),
+                Err(error) => {
+                    let request_id = execution::request_id_from_payload(message.payload())
+                        .ok()
+                        .and_then(|id| ClientRequestId::parse(id).ok());
+                    encode_automation_error(
+                        &error.automation_error(AutomationOperation::ExecutionStart, request_id),
+                    )
+                }
+            };
+        }
+        if crate::automation::mcp::is_mcp_frame(message.payload()) {
+            return match mcp::mcp_wire_from_authenticated_message(self, message, now) {
+                Ok(response) => Ok(response),
+                Err(error) if Self::fatal_channel_error(error) => Err(error),
+                Err(_) => Ok(crate::automation::mcp::handle_service_failure(
+                    message.payload(),
+                )),
+            };
+        }
+        match self.acquire_wire_from_authenticated_message(message, now) {
+            Ok(response) => Ok(response),
+            Err(error) if Self::fatal_channel_error(error) => Err(error),
+            Err(error) => encode_automation_error(
+                &error.automation_error(AutomationOperation::LeaseAcquire, None),
+            ),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_authentication_failure(&mut self, now: Instant) {
+        let allowed = self.rate_limiter.allow_global(
+            now,
+            RateLimitKind::AuthenticationFailure,
+            self.authority.failed_authentication_rate(),
+        );
+        self.observability.record_authentication_failure(!allowed);
     }
 }
 #[cfg(test)]

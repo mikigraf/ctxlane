@@ -85,6 +85,26 @@ fn authenticated_wire_failure_projection_is_automation_error_v1() {
 }
 
 #[test]
+fn deliberate_lifecycle_and_recovery_refusals_are_connection_local() {
+    assert!(!super::AutomationService::fatal_channel_error(
+        ServiceError::LifecycleMutationUnavailable
+    ));
+    assert!(!super::AutomationService::fatal_channel_error(
+        ServiceError::Store(crate::automation::store::StoreError::RecoveryRequired)
+    ));
+}
+
+#[test]
+fn database_unavailability_and_integrity_failure_are_loop_fatal() {
+    assert!(super::AutomationService::fatal_channel_error(
+        ServiceError::Store(crate::automation::store::StoreError::DatabaseUnavailable)
+    ));
+    assert!(super::AutomationService::fatal_channel_error(
+        ServiceError::Store(crate::automation::store::StoreError::IntegrityCheckFailed)
+    ));
+}
+
+#[test]
 fn error_projection_is_code_only_and_correlated() {
     let bytes = include_bytes!("../../../schemas/examples/identity-lease-request.v1.json");
     let request: crate::automation::contracts::IdentityLeaseRequest =
@@ -127,7 +147,7 @@ fn listener_binds_and_cleans_only_its_path() {
     use std::os::unix::fs::MetadataExt;
     let tmpdir = tempfile::TempDir::new().expect("create tmpdir");
     let socket_path = tmpdir.path().join("controller.sock");
-    let listener = LinuxServiceListener::bind(&socket_path).expect("bind listener");
+    let listener = LinuxServiceListener::bind(&socket_path, 2).expect("bind listener");
     let m = std::fs::symlink_metadata(&socket_path).expect("socket metadata");
     assert!(m.file_type().is_socket() && (m.mode() & 0o7777) == 0o600);
     drop(listener);

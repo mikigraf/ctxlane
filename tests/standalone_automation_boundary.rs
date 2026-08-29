@@ -368,14 +368,21 @@ fn mcp_serve_rejects_uncreatable_root_without_creating_it() {
         Some(0),
         "mcp serve should fail for uncreatable root"
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(not(feature = "unqualified-automation"))]
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "the gated MCP command must remain absent from the default CLI"
+    );
+
+    #[cfg(all(feature = "unqualified-automation", target_os = "linux"))]
     assert_eq!(
         output.status.code(),
         Some(2),
         "invalid input should produce exit code 2"
     );
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "unqualified-automation", target_os = "macos"))]
     assert_eq!(
         output.status.code(),
         Some(15),
@@ -383,13 +390,19 @@ fn mcp_serve_rejects_uncreatable_root_without_creating_it() {
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    #[cfg(target_os = "linux")]
+    #[cfg(not(feature = "unqualified-automation"))]
+    assert!(
+        stderr.contains("unrecognized subcommand 'mcp'"),
+        "default CLI must reject the gated command without path discovery, got: {stderr}"
+    );
+
+    #[cfg(all(feature = "unqualified-automation", target_os = "linux"))]
     assert!(
         stderr.contains("failed to read") || stderr.contains("invalid"),
         "stderr must contain a redacted path/configuration error, got: {stderr}"
     );
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "unqualified-automation", target_os = "macos"))]
     assert!(
         stderr.contains("unsupported"),
         "stderr must state the platform refusal, got: {stderr}"

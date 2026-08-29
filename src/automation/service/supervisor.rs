@@ -1,11 +1,9 @@
 //! Private service lifecycle state and signal handoff.
 //!
-//! This module is deliberately not wired into [`super::runtime`].  The
-//! existing runtime owns a listener and a store with non-trivial drop and
-//! recovery guarantees; connecting a new shutdown path to those values needs
-//! an end-to-end qualification pass.  Keeping this seam pure makes the
-//! lifecycle contract testable without accidentally closing either resource
-//! before held fake-harness sessions have been durably finalized.
+//! The Linux runtime drives this pure state machine while retaining its
+//! concrete listener and store. Keeping the ownership obligations explicit
+//! makes normal and internal-failure drains use the same durable fixed-harness
+//! finalization boundary.
 
 use std::sync::{
     Arc,
@@ -40,6 +38,7 @@ pub(crate) enum SupervisorState {
 pub(crate) enum DrainTrigger {
     StopMarker,
     TerminationSignal,
+    InternalFailure,
 }
 
 /// Result of asking a supervisor to begin draining.
@@ -388,6 +387,27 @@ mod tests {
 
         assert_eq!(
             supervisor.finalize(|| Ok::<_, &str>(())),
+            Ok(FinalizationOutcome::Stopped)
+        );
+        assert_eq!(supervisor.resources().held_fixed_harnesses(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn internal_failure_enters_the_same_durable_drain_path() {
+        let mut supervisor = supervisor();
+        assert!(supervisor.mark_ready().is_ok());
+        assert!(supervisor.retain_fixed_harness().is_ok());
+        assert_eq!(
+            supervisor.request_drain(DrainTrigger::InternalFailure),
+            DrainOutcome::Started
+        );
+        assert_eq!(
+            supervisor.drain_trigger(),
+            Some(DrainTrigger::InternalFailure)
+        );
+        assert_eq!(
+            supervisor.finalize(|| Ok::<_, ()>(())),
             Ok(FinalizationOutcome::Stopped)
         );
         assert_eq!(supervisor.resources().held_fixed_harnesses(), 0);

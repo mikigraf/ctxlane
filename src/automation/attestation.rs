@@ -18,7 +18,7 @@ mod unsupported;
 
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub(crate) use linux::{LinuxAttestor, LinuxAuthenticatedChannel};
+pub(crate) use linux::{ChannelIoError, LinuxAttestor, LinuxAuthenticatedChannel};
 #[cfg(target_os = "macos")]
 #[allow(unused_imports)]
 pub(crate) use macos::MacosDevelopmentAttestor;

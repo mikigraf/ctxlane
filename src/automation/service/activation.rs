@@ -101,20 +101,22 @@ impl AutomationActivationResolver for ProviderReadinessActivationResolver {
             .iter()
             .find(|(subject, _)| subject == verified.caller_subject())
             .ok_or(RefusalCode::CallerNotAllowed)?;
-        let evidence = self
-            .adapter
-            .probe(
-                &crate::automation::profile_readiness::ProviderReadinessQuery {
-                    profile_uid: &request.profile_uid,
-                    profile_ref: &request.profile_ref,
-                    provider: profile.provider(),
-                    auth_mode: crate::automation::profile_readiness::auth_mode(profile),
-                    environment: &request.environment,
-                    role: request.role,
-                    now: now.wall(),
-                },
-            )
-            .map_err(|_| RefusalCode::ProfileNotReady)?;
+        let evidence = crate::automation::profile_readiness::probe_with_bounded_executor(
+            Arc::clone(&self.adapter),
+            &crate::automation::profile_readiness::ProviderReadinessQuery {
+                profile_uid: &request.profile_uid,
+                profile_ref: &request.profile_ref,
+                provider: profile.provider(),
+                auth_mode: crate::automation::profile_readiness::auth_mode(profile),
+                environment: &request.environment,
+                role: request.role,
+                now: now.wall(),
+                deadline: crate::automation::profile_readiness::ProbeDeadline::after(
+                    std::time::Duration::from_secs(5),
+                ),
+            },
+        )
+        .map_err(|_| RefusalCode::ProfileNotReady)?;
         // The adapter is an explicit qualification seam and may be supplied
         // by a test/deployment integration. Bind its non-secret identity
         // evidence to the operator-owned profile before using it for either

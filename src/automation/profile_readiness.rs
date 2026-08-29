@@ -19,6 +19,14 @@ use crate::{
     },
     model::{ClaudeAuth, CodexAuth, Config, Profile},
 };
+use std::{
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
 
 #[path = "codex_wif_readiness.rs"]
 mod codex_wif_readiness;
@@ -67,6 +75,38 @@ pub(crate) enum ReadinessRefusal {
     CallerUnauthorized,
     ProfileNotFound,
     ProviderMismatch,
+    ProbeTimedOut,
+}
+
+/// Monotonic, capability-free cancellation boundary for one provider probe.
+/// Adapters must check it before and after every potentially blocking step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProbeDeadline(Instant);
+
+impl ProbeDeadline {
+    #[must_use]
+    pub(crate) fn after(timeout: Duration) -> Self {
+        let now = Instant::now();
+        Self(now.checked_add(timeout).unwrap_or(now))
+    }
+
+    #[must_use]
+    pub(crate) fn expired(self) -> bool {
+        Instant::now() >= self.0
+    }
+
+    #[must_use]
+    pub(crate) fn remaining(self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
+    }
+
+    pub(crate) fn check(self) -> Result<(), ReadinessRefusal> {
+        if self.expired() {
+            Err(ReadinessRefusal::ProbeTimedOut)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// The non-secret runtime evidence supplied by an explicitly selected
@@ -154,6 +194,7 @@ pub(crate) struct ProviderReadinessQuery<'a> {
     pub(crate) environment: &'a EnvironmentName,
     pub(crate) role: AgentRole,
     pub(crate) now: &'a UtcTimestamp,
+    pub(crate) deadline: ProbeDeadline,
 }
 
 /// Explicit provider-runtime seam.  Implementations must return fresh,
@@ -163,6 +204,220 @@ pub(crate) trait ProviderReadinessAdapter: Send + Sync {
         &self,
         query: &ProviderReadinessQuery<'_>,
     ) -> Result<ProviderReadinessEvidence, ReadinessRefusal>;
+}
+
+const BOUNDED_PROBE_WORKERS: usize = 4;
+const BOUNDED_PROBE_QUEUE: usize = 8;
+static ACTIVE_PROBE_WORK: AtomicUsize = AtomicUsize::new(0);
+static QUEUED_PROBE_WORK: AtomicUsize = AtomicUsize::new(0);
+static PEAK_ACTIVE_PROBE_WORK: AtomicUsize = AtomicUsize::new(0);
+static PEAK_QUEUED_PROBE_WORK: AtomicUsize = AtomicUsize::new(0);
+
+struct OwnedProviderReadinessQuery {
+    profile_uid: ProfileUid,
+    profile_ref: ProfileRef,
+    provider: Provider,
+    auth_mode: AutomationAuthMode,
+    environment: EnvironmentName,
+    role: AgentRole,
+    now: UtcTimestamp,
+    deadline: ProbeDeadline,
+}
+
+impl OwnedProviderReadinessQuery {
+    fn from_borrowed(query: &ProviderReadinessQuery<'_>) -> Self {
+        Self {
+            profile_uid: query.profile_uid.clone(),
+            profile_ref: query.profile_ref.clone(),
+            provider: query.provider,
+            auth_mode: query.auth_mode,
+            environment: query.environment.clone(),
+            role: query.role,
+            now: query.now.clone(),
+            deadline: query.deadline,
+        }
+    }
+
+    fn borrowed(&self) -> ProviderReadinessQuery<'_> {
+        ProviderReadinessQuery {
+            profile_uid: &self.profile_uid,
+            profile_ref: &self.profile_ref,
+            provider: self.provider,
+            auth_mode: self.auth_mode,
+            environment: &self.environment,
+            role: self.role,
+            now: &self.now,
+            deadline: self.deadline,
+        }
+    }
+}
+
+struct ProbeJob {
+    adapter: Arc<dyn ProviderReadinessAdapter>,
+    query: OwnedProviderReadinessQuery,
+    reply: mpsc::SyncSender<Result<ProviderReadinessEvidence, ReadinessRefusal>>,
+}
+
+fn record_peak(peak: &AtomicUsize, value: usize) {
+    let mut observed = peak.load(Ordering::Relaxed);
+    while value > observed {
+        match peak.compare_exchange_weak(observed, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(next) => observed = next,
+        }
+    }
+}
+
+fn try_reserve_queued_probe() -> bool {
+    let mut queued = QUEUED_PROBE_WORK.load(Ordering::Relaxed);
+    loop {
+        if queued >= BOUNDED_PROBE_QUEUE {
+            return false;
+        }
+        match QUEUED_PROBE_WORK.compare_exchange_weak(
+            queued,
+            queued + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                record_peak(&PEAK_QUEUED_PROBE_WORK, queued + 1);
+                return true;
+            }
+            Err(next) => queued = next,
+        }
+    }
+}
+
+fn run_probe_job(job: ProbeJob) {
+    let ProbeJob {
+        adapter,
+        query,
+        reply,
+    } = job;
+    QUEUED_PROBE_WORK.fetch_sub(1, Ordering::Relaxed);
+    if query.deadline.expired() {
+        let _ = reply.try_send(Err(ReadinessRefusal::ProbeTimedOut));
+        return;
+    }
+    let active = ACTIVE_PROBE_WORK.fetch_add(1, Ordering::Relaxed) + 1;
+    record_peak(&PEAK_ACTIVE_PROBE_WORK, active);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        adapter.probe(&query.borrowed())
+    }))
+    .unwrap_or(Err(ReadinessRefusal::ProbeTimedOut));
+    ACTIVE_PROBE_WORK.fetch_sub(1, Ordering::Relaxed);
+    let _ = reply.try_send(result);
+}
+
+fn create_probe_pool(
+    simulated_spawn_failure: Option<usize>,
+) -> Result<mpsc::SyncSender<ProbeJob>, ()> {
+    let (sender, receiver) = mpsc::sync_channel::<ProbeJob>(BOUNDED_PROBE_QUEUE);
+    let receiver = Arc::new(Mutex::new(receiver));
+    for index in 0..BOUNDED_PROBE_WORKERS {
+        if simulated_spawn_failure == Some(index) {
+            return Err(());
+        }
+        let receiver = Arc::clone(&receiver);
+        std::thread::Builder::new()
+            .name(format!("ctxlane-readiness-{index}"))
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let Ok(receiver) = receiver.lock() else {
+                            return;
+                        };
+                        match receiver.recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        }
+                    };
+                    run_probe_job(job);
+                }
+            })
+            .map_err(|_| ())?;
+    }
+    Ok(sender)
+}
+
+fn bounded_probe_sender() -> Result<&'static mpsc::SyncSender<ProbeJob>, ReadinessRefusal> {
+    static SENDER: OnceLock<Result<mpsc::SyncSender<ProbeJob>, ()>> = OnceLock::new();
+    SENDER
+        .get_or_init(|| create_probe_pool(None))
+        .as_ref()
+        .map_err(|()| ReadinessRefusal::ProbeTimedOut)
+}
+
+/// Invoke a provider adapter through the fixed process-wide worker pool.
+/// A deadline-ignoring adapter can occupy at most one of the fixed workers;
+/// requests never create threads and queue saturation fails closed.
+pub(crate) fn probe_with_bounded_executor(
+    adapter: Arc<dyn ProviderReadinessAdapter>,
+    query: &ProviderReadinessQuery<'_>,
+) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+    query.deadline.check()?;
+    let sender = bounded_probe_sender()?;
+    if !try_reserve_queued_probe() {
+        return Err(ReadinessRefusal::ProbeTimedOut);
+    }
+    let (reply, response) = mpsc::sync_channel(1);
+    if sender
+        .try_send(ProbeJob {
+            adapter,
+            query: OwnedProviderReadinessQuery::from_borrowed(query),
+            reply,
+        })
+        .is_err()
+    {
+        QUEUED_PROBE_WORK.fetch_sub(1, Ordering::Relaxed);
+        return Err(ReadinessRefusal::ProbeTimedOut);
+    }
+    response
+        .recv_timeout(query.deadline.remaining())
+        .map_err(|_| ReadinessRefusal::ProbeTimedOut)?
+}
+
+#[cfg(test)]
+fn bounded_probe_worker_count() -> usize {
+    BOUNDED_PROBE_WORKERS
+}
+
+#[cfg(test)]
+fn bounded_probe_work_snapshot() -> (usize, usize, usize, usize) {
+    (
+        ACTIVE_PROBE_WORK.load(Ordering::Relaxed),
+        QUEUED_PROBE_WORK.load(Ordering::Relaxed),
+        PEAK_ACTIVE_PROBE_WORK.load(Ordering::Relaxed),
+        PEAK_QUEUED_PROBE_WORK.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+fn test_probe_job(
+    adapter: Arc<dyn ProviderReadinessAdapter>,
+    query: &ProviderReadinessQuery<'_>,
+) -> ProbeJob {
+    let (reply, _response) = mpsc::sync_channel(1);
+    assert!(try_reserve_queued_probe());
+    ProbeJob {
+        adapter,
+        query: OwnedProviderReadinessQuery::from_borrowed(query),
+        reply,
+    }
+}
+
+struct BoundedProviderReadinessAdapter {
+    inner: Arc<dyn ProviderReadinessAdapter>,
+}
+
+impl ProviderReadinessAdapter for BoundedProviderReadinessAdapter {
+    fn probe(
+        &self,
+        query: &ProviderReadinessQuery<'_>,
+    ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+        probe_with_bounded_executor(Arc::clone(&self.inner), query)
+    }
 }
 
 /// Deterministic, credential-free adapter for local qualification and tests.
@@ -196,6 +451,7 @@ impl ProviderReadinessAdapter for FixedFakeProviderAdapter {
         &self,
         query: &ProviderReadinessQuery<'_>,
     ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+        query.deadline.check()?;
         if query.profile_uid != &self.profile_uid
             || query.profile_ref != &self.profile_ref
             || query.provider != self.profile_ref.provider()
@@ -203,6 +459,7 @@ impl ProviderReadinessAdapter for FixedFakeProviderAdapter {
             return Err(ReadinessRefusal::ProfileNotFound);
         }
         let _ = (&query.auth_mode, query.environment, query.role, query.now);
+        query.deadline.check()?;
         Ok(self.evidence.clone())
     }
 }
@@ -342,6 +599,7 @@ pub(crate) fn evaluate_profile_with_adapter(
         environment,
         role,
         now,
+        deadline: ProbeDeadline::after(Duration::from_millis(u64::from(probe_timeout.get()))),
     })?;
     evaluate_profile_with_evidence(
         config,
@@ -355,6 +613,38 @@ pub(crate) fn evaluate_profile_with_adapter(
         probe_timeout,
         now,
         Some(&evidence),
+    )
+}
+
+/// Service-path adapter evaluation with an externally enforced monotonic
+/// timeout and fixed worker/queue bounds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_profile_with_bounded_adapter(
+    config: &Config,
+    authority: &PreparedAuthority,
+    caller: &CallerSubject,
+    host: &HostIdentity,
+    profile_uid: &ProfileUid,
+    profile_ref: &ProfileRef,
+    environment: &EnvironmentName,
+    role: AgentRole,
+    probe_timeout: ProbeTimeoutMilliseconds,
+    now: &UtcTimestamp,
+    adapter: Arc<dyn ProviderReadinessAdapter>,
+) -> Result<AutomationReadiness, ReadinessRefusal> {
+    let bounded = BoundedProviderReadinessAdapter { inner: adapter };
+    evaluate_profile_with_adapter(
+        config,
+        authority,
+        caller,
+        host,
+        profile_uid,
+        profile_ref,
+        environment,
+        role,
+        probe_timeout,
+        now,
+        &bounded,
     )
 }
 

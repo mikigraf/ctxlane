@@ -4,9 +4,14 @@ use std::{
     os::fd::OwnedFd,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use super::channel::{
+    ConnectionAction, ConnectionCapacity, ConnectionPermit, OneRecordState, ReadOutcome,
+    WriteOutcome,
+};
 #[cfg(target_os = "linux")]
 use super::supervisor::{
     DrainTrigger, FinalizationError, ServiceSupervisor, SignalDrainHook, SupervisorError,
@@ -34,7 +39,7 @@ pub(crate) struct LinuxServiceListener {
 
 #[cfg(target_os = "linux")]
 impl LinuxServiceListener {
-    pub(crate) fn bind(path: &Path) -> Result<Self, ServiceError> {
+    pub(crate) fn bind(path: &Path, backlog: u16) -> Result<Self, ServiceError> {
         if !path.is_absolute() {
             return Err(ServiceError::InvalidRequest);
         }
@@ -51,17 +56,15 @@ impl LinuxServiceListener {
         let socket_addr =
             rustix::net::SocketAddrUnix::new(path).map_err(|_| ServiceError::InvalidRequest)?;
         rustix::net::bind(&socket_fd, &socket_addr).map_err(|_| ServiceError::InvalidRequest)?;
-        rustix::net::listen(&socket_fd, 16).map_err(|_| ServiceError::InvalidRequest)?;
+        rustix::net::listen(&socket_fd, i32::from(backlog))
+            .map_err(|_| ServiceError::InvalidRequest)?;
         // The descriptor refers to the socket endpoint, while the control
         // boundary is the pathname clients discover. Set permissions on the
         // bound pathname and validate that exact inode immediately below.
         // The parent directory is owner-controlled by AppPaths, and any
         // replacement is rejected by the inode/type check.
-        rustix::fs::chmod(
-            path,
-            rustix::fs::Mode::OWNER_READ | rustix::fs::Mode::OWNER_WRITE,
-        )
-        .map_err(|_| ServiceError::InvalidRequest)?;
+        rustix::fs::chmod(path, rustix::fs::Mode::from_raw_mode(0o600))
+            .map_err(|_| ServiceError::InvalidRequest)?;
         let socket_metadata =
             fs::symlink_metadata(path).map_err(|_| ServiceError::InvalidRequest)?;
         let effective_uid = rustix::process::geteuid().as_raw();
@@ -78,25 +81,12 @@ impl LinuxServiceListener {
         })
     }
 
-    pub(crate) fn try_accept_authenticated(
-        &self,
-        authority: &PreparedAuthority,
-    ) -> Result<
-        Option<crate::automation::attestation::LinuxAuthenticatedChannel<OwnedFd>>,
-        ServiceError,
-    > {
+    pub(crate) fn try_accept(&self) -> Result<Option<OwnedFd>, ServiceError> {
         match rustix::net::accept_with(
             &self.socket_fd,
             rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
         ) {
-            Ok(accepted_fd) => {
-                let channel = crate::automation::attestation::LinuxAuthenticatedChannel::new(
-                    accepted_fd,
-                    authority,
-                )
-                .map_err(|_| ServiceError::CallerUnauthenticated)?;
-                Ok(Some(channel))
-            }
+            Ok(accepted_fd) => Ok(Some(accepted_fd)),
             Err(rustix::io::Errno::AGAIN) => Ok(None),
             Err(_) => Err(ServiceError::InvalidRequest),
         }
@@ -141,6 +131,16 @@ struct LinuxServiceRuntime {
     service: AutomationService,
     listener: LinuxServiceListener,
     generation: ServiceClockGeneration,
+    pending: Vec<PendingConnection>,
+    capacity: ConnectionCapacity,
+}
+
+#[cfg(target_os = "linux")]
+struct PendingConnection {
+    channel: crate::automation::attestation::LinuxAuthenticatedChannel<OwnedFd>,
+    state: OneRecordState,
+    response: Option<Vec<u8>>,
+    _permit: ConnectionPermit,
 }
 
 #[cfg(target_os = "linux")]
@@ -152,13 +152,14 @@ impl LinuxServiceRuntime {
         let epoch = Instant::now();
         let authority = PreparedAuthority::load(paths, installation_uid)
             .map_err(|_| ServiceError::InvalidRequest)?;
+        let limits = authority.service_limits();
         let boot_id = read_boot_id().map_err(|_| ServiceError::InvalidRequest)?;
         let evidence = ServiceStartEvidence::new(&boot_id)?;
         if !listener_qualified(&authority, &evidence) {
             return Err(ServiceError::UnsupportedPlatform);
         }
         let wall = sample_wall().map_err(|_| ServiceError::InvalidRequest)?;
-        let service = AutomationService::open_with_clock(
+        let mut service = AutomationService::open_with_clock(
             paths,
             installation_uid,
             authority,
@@ -175,14 +176,32 @@ impl LinuxServiceRuntime {
             remove_stop_marker(&paths.automation_stop_request(), marker)?;
         }
 
-        let listener = LinuxServiceListener::bind(&paths.automation_controller_socket())?;
+        let listener = LinuxServiceListener::bind(
+            &paths.automation_controller_socket(),
+            limits.max_connections,
+        )?;
         make_nonblocking(&listener)?;
+        let process_start = read_process_start_time(std::process::id())?;
+        let record = format!(
+            "ctxlane-service-lock/v1\npid={}\nstart={}\nboot={}\nsocket_dev={}\nsocket_ino={}\n",
+            std::process::id(),
+            process_start,
+            boot_id,
+            listener.socket_identity.0,
+            listener.socket_identity.1,
+        );
+        service.publish_service_lock_record(record.as_bytes())?;
 
         Ok(Self {
             epoch,
             service,
             listener,
             generation,
+            pending: Vec::with_capacity(usize::from(limits.max_connections)),
+            capacity: ConnectionCapacity::new(
+                limits.max_connections,
+                limits.max_connections_per_controller,
+            ),
         })
     }
 
@@ -194,6 +213,193 @@ impl LinuxServiceRuntime {
             self.generation,
         ))
     }
+
+    fn accept_ready(&mut self, now: Instant) -> Result<usize, ServiceError> {
+        let mut completed = 0;
+        let maximum = usize::from(self.service.authority.service_limits().max_connections);
+        for _ in 0..=maximum {
+            let Some(socket) = self.listener.try_accept()? else {
+                break;
+            };
+            let Some(mut permit) = self.capacity.try_accept() else {
+                drop(socket);
+                completed += 1;
+                continue;
+            };
+            let channel = match crate::automation::attestation::LinuxAuthenticatedChannel::new(
+                socket,
+                &self.service.authority,
+            ) {
+                Ok(channel) => channel,
+                Err(_) => {
+                    self.service.record_authentication_failure(now);
+                    completed += 1;
+                    continue;
+                }
+            };
+            if permit.authenticate(channel.subject().clone()).is_err() {
+                completed += 1;
+                continue;
+            }
+            let timeout = Duration::from_millis(u64::from(
+                self.service
+                    .authority
+                    .service_limits()
+                    .read_timeout_milliseconds,
+            ));
+            self.pending.push(PendingConnection {
+                channel,
+                state: OneRecordState::accepted(now, timeout),
+                response: None,
+                _permit: permit,
+            });
+        }
+        Ok(completed)
+    }
+
+    fn drive_connections(&mut self) -> Result<usize, ServiceError> {
+        use rustix::event::{PollFd, PollFlags};
+
+        let now = Instant::now();
+        let nearest = self
+            .pending
+            .iter()
+            .map(|pending| pending.state.deadline())
+            .min();
+        let wait = nearest.map_or(Duration::from_millis(50), |deadline| {
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50))
+        });
+        let timeout = rustix::event::Timespec {
+            tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(wait.subsec_nanos()),
+        };
+        let mut polls = Vec::with_capacity(self.pending.len() + 1);
+        polls.push(PollFd::new(&self.listener.socket_fd, PollFlags::IN));
+        for pending in &self.pending {
+            let interest = if pending.response.is_some() {
+                PollFlags::OUT
+            } else {
+                PollFlags::IN
+            };
+            polls.push(PollFd::from_borrowed_fd(pending.channel.as_fd(), interest));
+        }
+        match rustix::event::poll(&mut polls, Some(&timeout)) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => return Ok(0),
+            Err(_) => return Err(ServiceError::InvalidRequest),
+        }
+        let listener_ready = polls[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP);
+        let ready: Vec<_> = polls[1..].iter().map(PollFd::revents).collect();
+        drop(polls);
+
+        let mut completed = if listener_ready {
+            self.accept_ready(Instant::now())?
+        } else {
+            0
+        };
+        // Sample after the potentially blocking poll so authorization and
+        // durable transitions never use a pre-wait wall/monotonic value.
+        let dispatch_clock = self.sample_clock()?;
+        let now = Instant::now();
+        let mut index = ready.len();
+        while index > 0 {
+            index -= 1;
+            let events = ready[index];
+            let pending = &mut self.pending[index];
+            let close = if pending.response.is_none() {
+                if events.intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP)
+                    || now >= pending.state.deadline()
+                {
+                    let outcome = match pending.channel.receive_message(&self.service.authority) {
+                        Ok(message) => {
+                            let response = self
+                                .service
+                                .response_for_authenticated_message(&message, &dispatch_clock)?;
+                            drop(message);
+                            if response.is_empty() {
+                                ReadOutcome::Malformed
+                            } else {
+                                pending.response = Some(response);
+                                ReadOutcome::Record
+                            }
+                        }
+                        Err(crate::automation::attestation::ChannelIoError::WouldBlock) => {
+                            ReadOutcome::WouldBlock
+                        }
+                        Err(crate::automation::attestation::ChannelIoError::Closed) => {
+                            ReadOutcome::Eof
+                        }
+                        Err(crate::automation::attestation::ChannelIoError::Rejected) => {
+                            ReadOutcome::Malformed
+                        }
+                    };
+                    match pending.state.on_read(now, outcome) {
+                        ConnectionAction::Dispatch => {
+                            pending.state.queue_response(
+                                now,
+                                Duration::from_millis(u64::from(
+                                    self.service
+                                        .authority
+                                        .service_limits()
+                                        .write_timeout_milliseconds,
+                                )),
+                            );
+                            false
+                        }
+                        ConnectionAction::Close => true,
+                        ConnectionAction::WaitReadable => false,
+                        ConnectionAction::WaitWritable => true,
+                    }
+                } else {
+                    false
+                }
+            } else if events.intersects(PollFlags::OUT | PollFlags::ERR | PollFlags::HUP)
+                || now >= pending.state.deadline()
+            {
+                let response = pending.response.as_deref().unwrap_or_default();
+                let outcome = match pending
+                    .channel
+                    .send_message(&self.service.authority, response)
+                {
+                    Ok(()) => WriteOutcome::Sent,
+                    Err(crate::automation::attestation::ChannelIoError::WouldBlock) => {
+                        WriteOutcome::WouldBlock
+                    }
+                    Err(_) => WriteOutcome::Failed,
+                };
+                matches!(
+                    pending.state.on_write(now, outcome),
+                    ConnectionAction::Close
+                )
+            } else {
+                false
+            };
+            if close {
+                self.pending.swap_remove(index);
+                completed += 1;
+            }
+        }
+        Ok(completed)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_start_time(pid: u32) -> Result<u64, ServiceError> {
+    let value = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|_| ServiceError::InvalidRequest)?;
+    let end = value.rfind(')').ok_or(ServiceError::InvalidRequest)?;
+    value
+        .get(end + 1..)
+        .ok_or(ServiceError::InvalidRequest)?
+        .split_whitespace()
+        .nth(19)
+        .ok_or(ServiceError::InvalidRequest)?
+        .parse()
+        .map_err(|_| ServiceError::InvalidRequest)
 }
 
 #[cfg(target_os = "linux")]
@@ -431,12 +637,8 @@ pub(crate) fn start_service(
                 return Ok(());
             }
 
-            let clock = runtime.sample_clock()?;
-            match runtime
-                .service
-                .try_accept_and_respond(&runtime.listener, &clock)
-            {
-                Ok(true) => {
+            match runtime.drive_connections() {
+                Ok(completed) if completed > 0 => {
                     if once {
                         // `once` is a normal bounded completion rather than an
                         // external drain trigger. Preserve its existing
@@ -446,10 +648,17 @@ pub(crate) fn start_service(
                         return Ok(());
                     }
                 }
-                Ok(false) => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                Ok(_) => {}
+                Err(primary) => {
+                    let _ = supervisor.request_drain(DrainTrigger::InternalFailure);
+                    return match finalize_draining_runtime(&mut runtime, &mut supervisor) {
+                        Ok(()) => Err(primary),
+                        Err(finalization) => Err(ServiceError::with_finalization_failure(
+                            primary,
+                            finalization,
+                        )),
+                    };
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -471,48 +680,177 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
     #[cfg(target_os = "linux")]
     {
         let socket_path = paths.automation_controller_socket();
+        let lock_path = paths.automation_service_lock();
         let effective_uid = rustix::process::geteuid().as_raw();
-        match fs::symlink_metadata(&socket_path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_socket()
-                    && metadata.uid() == effective_uid
-                    && (metadata.mode() & 0o7777) == 0o600
+        let socket_metadata = fs::symlink_metadata(&socket_path);
+        let lock_metadata = fs::symlink_metadata(&lock_path);
+        let Ok(lock_metadata) = lock_metadata else {
+            return Ok(
+                if matches!(&socket_metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
                 {
-                    // A socket can survive SIGKILL. Re-check the current owner
-                    // configuration and boot evidence before reporting a
-                    // running listener; an orphaned or stale socket is unsafe.
-                    let metadata_store = crate::config::MetadataStore::new(paths.clone());
-                    let qualified = metadata_store
-                        .load_config()
-                        .ok()
-                        .and_then(|config| {
-                            PreparedAuthority::load(paths, &config.installation_uid).ok()
-                        })
-                        .and_then(|authority| {
-                            read_boot_id().ok().and_then(|boot_id| {
-                                ServiceStartEvidence::new(&boot_id)
-                                    .ok()
-                                    .map(|evidence| listener_qualified(&authority, &evidence))
-                            })
-                        })
-                        .unwrap_or(false);
-                    // A fresh CLOEXEC connection distinguishes a live listener
-                    // from a pathname left behind after an abrupt exit.
-                    if qualified && service_socket_accepting(&socket_path) {
-                        Ok(ServiceLifecycleStatus::Running)
-                    } else {
-                        Ok(ServiceLifecycleStatus::Unsafe)
-                    }
+                    ServiceLifecycleStatus::Stopped
                 } else {
-                    Ok(ServiceLifecycleStatus::Unsafe)
-                }
+                    ServiceLifecycleStatus::Unsafe
+                },
+            );
+        };
+        if !lock_metadata.is_file()
+            || lock_metadata.uid() != effective_uid
+            || (lock_metadata.mode() & 0o7777) != 0o600
+        {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
+        let fd = match rustix::fs::open(
+            &lock_path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(_) => return Ok(ServiceLifecycleStatus::Unsafe),
+        };
+        let mut file = fs::File::from(fd);
+        let opened = match file.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(ServiceLifecycleStatus::Unsafe),
+        };
+        if (opened.dev(), opened.ino()) != (lock_metadata.dev(), lock_metadata.ino()) {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => {}
+            Ok(()) => {
+                let _ = file.unlock();
+                return Ok(
+                    if matches!(&socket_metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        ServiceLifecycleStatus::Stopped
+                    } else {
+                        ServiceLifecycleStatus::Unsafe
+                    },
+                );
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(ServiceLifecycleStatus::Stopped)
+            Err(_) => return Ok(ServiceLifecycleStatus::Unsafe),
+        }
+        let Ok(socket_metadata) = socket_metadata else {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        };
+        if !socket_metadata.file_type().is_socket()
+            || socket_metadata.uid() != effective_uid
+            || (socket_metadata.mode() & 0o7777) != 0o600
+        {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
+        use std::io::Read;
+        let mut record = String::new();
+        if (&mut file).take(513).read_to_string(&mut record).is_err() || record.len() > 512 {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
+        let Some(owner) = parse_service_lock_record(&record) else {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        };
+        if owner.socket_identity != (socket_metadata.dev(), socket_metadata.ino())
+            || read_boot_id().ok().as_deref() != Some(owner.boot_id.as_str())
+            || read_process_start_time(owner.pid).ok() != Some(owner.process_start)
+            || lock_holder_pid(&lock_metadata) != Some(owner.pid)
+        {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
+        let Ok(final_lock) = fs::symlink_metadata(&lock_path) else {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        };
+        let Ok(final_socket) = fs::symlink_metadata(&socket_path) else {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        };
+        if !final_lock.is_file()
+            || final_lock.uid() != effective_uid
+            || (final_lock.mode() & 0o7777) != 0o600
+            || !final_socket.file_type().is_socket()
+            || final_socket.uid() != effective_uid
+            || (final_socket.mode() & 0o7777) != 0o600
+            || (final_socket.dev(), final_socket.ino()) != owner.socket_identity
+            || (final_lock.dev(), final_lock.ino()) != (opened.dev(), opened.ino())
+            || lock_holder_pid(&final_lock) != Some(owner.pid)
+            || !matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+        {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
+        Ok(ServiceLifecycleStatus::Running)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lock_holder_pid(metadata: &fs::Metadata) -> Option<u32> {
+    let locks = fs::read_to_string("/proc/locks").ok()?;
+    let major = rustix::fs::major(metadata.dev());
+    let minor = rustix::fs::minor(metadata.dev());
+    let mut holder = None;
+    for line in locks.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() < 6 || fields[1] != "FLOCK" || fields[3] != "WRITE" {
+            continue;
+        }
+        let mut identity = fields[5].split(':');
+        let Some(observed_major) = identity
+            .next()
+            .and_then(|value| u32::from_str_radix(value, 16).ok())
+        else {
+            continue;
+        };
+        let Some(observed_minor) = identity
+            .next()
+            .and_then(|value| u32::from_str_radix(value, 16).ok())
+        else {
+            continue;
+        };
+        let Some(observed_inode) = identity.next().and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if identity.next().is_none()
+            && observed_major == major
+            && observed_minor == minor
+            && observed_inode == metadata.ino()
+        {
+            let pid = fields[4].parse::<u32>().ok()?;
+            if holder.replace(pid).is_some() {
+                return None;
             }
-            Err(_) => Ok(ServiceLifecycleStatus::Unsafe),
         }
     }
+    holder
+}
+
+#[cfg(target_os = "linux")]
+struct ServiceLockOwner {
+    pid: u32,
+    process_start: u64,
+    boot_id: String,
+    socket_identity: (u64, u64),
+}
+
+#[cfg(target_os = "linux")]
+fn parse_service_lock_record(record: &str) -> Option<ServiceLockOwner> {
+    let mut lines = record.lines();
+    if lines.next()? != "ctxlane-service-lock/v1" {
+        return None;
+    }
+    let pid = lines.next()?.strip_prefix("pid=")?.parse().ok()?;
+    let process_start = lines.next()?.strip_prefix("start=")?.parse().ok()?;
+    let boot_id = lines.next()?.strip_prefix("boot=")?.to_owned();
+    let socket_device = lines.next()?.strip_prefix("socket_dev=")?.parse().ok()?;
+    let socket_inode = lines.next()?.strip_prefix("socket_ino=")?.parse().ok()?;
+    if lines.next().is_some() || boot_id.is_empty() {
+        return None;
+    }
+    Some(ServiceLockOwner {
+        pid,
+        process_start,
+        boot_id,
+        socket_identity: (socket_device, socket_inode),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -567,10 +905,10 @@ pub(crate) fn request_service_stop(
                 | rustix::fs::OFlags::EXCL
                 | rustix::fs::OFlags::CLOEXEC
                 | rustix::fs::OFlags::NOFOLLOW,
-            rustix::fs::Mode::OWNER_READ | rustix::fs::Mode::OWNER_WRITE,
+            rustix::fs::Mode::from_raw_mode(0o600),
         ) {
             Ok(fd) => {
-                let file = fs::File::from(fd);
+                let mut file = fs::File::from(fd);
                 let metadata = match file.metadata() {
                     Ok(metadata) => metadata,
                     Err(_) => return Err(ServiceError::InvalidRequest),
@@ -579,12 +917,7 @@ pub(crate) fn request_service_stop(
                 let ino = metadata.ino();
 
                 let result: Result<ServiceLifecycleStatus, ServiceError> = (|| {
-                    if rustix::fs::fchmod(
-                        &file,
-                        rustix::fs::Mode::OWNER_READ | rustix::fs::Mode::OWNER_WRITE,
-                    )
-                    .is_err()
-                    {
+                    if rustix::fs::fchmod(&file, rustix::fs::Mode::from_raw_mode(0o600)).is_err() {
                         return Err(ServiceError::InvalidRequest);
                     }
 
@@ -629,5 +962,140 @@ pub(crate) fn request_service_stop(
             },
             Err(_) => Err(ServiceError::InvalidRequest),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{
+        fs,
+        io::{Seek, Write},
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    use super::*;
+
+    #[test]
+    fn strict_service_lock_record_parser_rejects_ambiguity() {
+        let valid =
+            "ctxlane-service-lock/v1\npid=42\nstart=99\nboot=boot-id\nsocket_dev=7\nsocket_ino=8\n";
+        let owner = parse_service_lock_record(valid).expect("parse exact record");
+        assert_eq!(owner.pid, 42);
+        assert_eq!(owner.process_start, 99);
+        assert_eq!(owner.boot_id, "boot-id");
+        assert_eq!(owner.socket_identity, (7, 8));
+        assert!(parse_service_lock_record(&format!("{valid}extra=value\n")).is_none());
+        assert!(parse_service_lock_record(&valid.replace("pid=42", "pid=not-a-pid")).is_none());
+        assert!(parse_service_lock_record(&valid.replace("boot=boot-id\n", "")).is_none());
+    }
+
+    #[test]
+    fn running_status_correlates_lock_owner_without_connecting() {
+        let temporary = tempfile::TempDir::new().expect("temporary directory");
+        let paths = AppPaths::for_root(temporary.path());
+        fs::create_dir_all(paths.automation_state_dir()).expect("create automation state");
+        fs::set_permissions(
+            paths.automation_state_dir(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("secure automation state");
+
+        let listener = LinuxServiceListener::bind(&paths.automation_controller_socket(), 2)
+            .expect("bind listener");
+        make_nonblocking(&listener).expect("nonblocking listener");
+        let socket =
+            fs::symlink_metadata(paths.automation_controller_socket()).expect("socket metadata");
+        let mut lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(paths.automation_service_lock())
+            .expect("open lock");
+        fs::set_permissions(
+            paths.automation_service_lock(),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("secure lock");
+        lock.try_lock().expect("hold service lock");
+        let record = format!(
+            "ctxlane-service-lock/v1\npid={}\nstart={}\nboot={}\nsocket_dev={}\nsocket_ino={}\n",
+            std::process::id(),
+            read_process_start_time(std::process::id()).expect("process birth"),
+            read_boot_id().expect("boot id"),
+            socket.dev(),
+            socket.ino(),
+        );
+        lock.set_len(0).expect("truncate lock record");
+        lock.rewind().expect("rewind lock record");
+        lock.write_all(record.as_bytes())
+            .expect("write lock record");
+        lock.sync_all().expect("sync lock record");
+
+        for _ in 0..3 {
+            assert_eq!(service_status(&paths), Ok(ServiceLifecycleStatus::Running));
+        }
+        assert!(
+            listener.try_accept().expect("probe accept queue").is_none(),
+            "status inspection must not create service connections"
+        );
+
+        for stale in [
+            record.replace(&format!("pid={}", std::process::id()), "pid=4294967295"),
+            record.replace(
+                &format!(
+                    "start={}",
+                    read_process_start_time(std::process::id()).expect("process birth")
+                ),
+                "start=0",
+            ),
+            record.replace(
+                &format!("boot={}", read_boot_id().expect("boot id")),
+                "boot=stale-boot",
+            ),
+            record.replace(
+                &format!("socket_ino={}", socket.ino()),
+                &format!("socket_ino={}", socket.ino().saturating_add(1)),
+            ),
+        ] {
+            lock.set_len(0).expect("truncate stale record");
+            lock.rewind().expect("rewind stale record");
+            lock.write_all(stale.as_bytes())
+                .expect("write stale record");
+            lock.sync_all().expect("sync stale record");
+            assert_eq!(service_status(&paths), Ok(ServiceLifecycleStatus::Unsafe));
+        }
+        lock.set_len(0).expect("truncate restored record");
+        lock.rewind().expect("rewind restored record");
+        lock.write_all(record.as_bytes())
+            .expect("restore lock record");
+        lock.sync_all().expect("sync restored record");
+
+        lock.unlock().expect("unlock service lock");
+        assert_eq!(
+            service_status(&paths),
+            Ok(ServiceLifecycleStatus::Unsafe),
+            "an unlocked lock cannot authorize an existing socket"
+        );
+        lock.try_lock().expect("relock service lock");
+        fs::remove_file(paths.automation_service_lock()).expect("unlink test lock path");
+        fs::File::create(paths.automation_service_lock()).expect("replace lock path");
+        fs::set_permissions(
+            paths.automation_service_lock(),
+            fs::Permissions::from_mode(0o600),
+        )
+        .expect("secure replacement lock");
+        assert_eq!(
+            service_status(&paths),
+            Ok(ServiceLifecycleStatus::Unsafe),
+            "a replacement lock inode cannot authorize the live socket"
+        );
+        lock.unlock().expect("unlock original service lock");
+        drop(listener);
+        assert_eq!(
+            service_status(&paths),
+            Ok(ServiceLifecycleStatus::Stopped),
+            "a persistent unlocked lock with no socket is stopped"
+        );
     }
 }

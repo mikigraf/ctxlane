@@ -6,9 +6,6 @@
 
 use std::{collections::HashMap, time::Instant};
 
-#[cfg(test)]
-use std::time::Duration;
-
 use crate::automation::{
     authority::{ControllerRateLimits, RateLimit},
     contracts::{CallerSubject, HostIdentity},
@@ -42,7 +39,6 @@ struct CallerHostKey {
 pub(crate) struct ServiceRateLimiter {
     keyed: HashMap<(CallerHostKey, RateLimitKind), Counter>,
     global: HashMap<RateLimitKind, Counter>,
-    now: Instant,
 }
 
 impl ServiceRateLimiter {
@@ -51,7 +47,6 @@ impl ServiceRateLimiter {
         Self {
             keyed: HashMap::new(),
             global: HashMap::new(),
-            now: Instant::now(),
         }
     }
 
@@ -59,6 +54,7 @@ impl ServiceRateLimiter {
     /// budget. Provider work is never performed while this gate runs.
     pub(crate) fn allow(
         &mut self,
+        now: Instant,
         kind: RateLimitKind,
         caller: &CallerSubject,
         host: &HostIdentity,
@@ -71,14 +67,19 @@ impl ServiceRateLimiter {
             caller: caller.clone(),
             host: host.clone(),
         };
-        Self::allow_counter(self.now, &mut self.keyed, (key, kind), budget)
+        Self::allow_counter(now, &mut self.keyed, (key, kind), budget)
     }
 
     /// Consume one global token for failures where no authenticated caller is
     /// available (for example, malformed peer credentials). The budget is
     /// service-global and comes from the operator authority configuration.
-    pub(crate) fn allow_global(&mut self, kind: RateLimitKind, budget: RateLimit) -> bool {
-        Self::allow_counter(self.now, &mut self.global, kind, budget)
+    pub(crate) fn allow_global(
+        &mut self,
+        now: Instant,
+        kind: RateLimitKind,
+        budget: RateLimit,
+    ) -> bool {
+        Self::allow_counter(now, &mut self.global, kind, budget)
     }
 
     fn allow_counter<K: Eq + std::hash::Hash>(
@@ -102,11 +103,6 @@ impl ServiceRateLimiter {
             counter.tokens -= 1;
             true
         }
-    }
-
-    #[cfg(test)]
-    fn advance(&mut self, duration: Duration) {
-        self.now += duration;
     }
 }
 
@@ -184,31 +180,63 @@ mod tests {
     #[test]
     fn keyed_budgets_use_each_configured_controller_limit() {
         let mut limiter = ServiceRateLimiter::new();
+        let now = Instant::now();
         let caller_one = caller("one");
         let host = host("one");
         let limits = limits();
 
         for _ in 0..2 {
-            assert!(limiter.allow(RateLimitKind::Acquisition, &caller_one, &host, limits));
+            assert!(limiter.allow(now, RateLimitKind::Acquisition, &caller_one, &host, limits));
         }
-        assert!(!limiter.allow(RateLimitKind::Acquisition, &caller_one, &host, limits));
+        assert!(!limiter.allow(now, RateLimitKind::Acquisition, &caller_one, &host, limits));
 
         for _ in 0..3 {
-            assert!(limiter.allow(RateLimitKind::ReadinessProbe, &caller_one, &host, limits));
+            assert!(limiter.allow(
+                now,
+                RateLimitKind::ReadinessProbe,
+                &caller_one,
+                &host,
+                limits
+            ));
         }
-        assert!(!limiter.allow(RateLimitKind::ReadinessProbe, &caller_one, &host, limits));
+        assert!(!limiter.allow(
+            now,
+            RateLimitKind::ReadinessProbe,
+            &caller_one,
+            &host,
+            limits
+        ));
 
         for _ in 0..4 {
-            assert!(limiter.allow(RateLimitKind::PrincipalMismatch, &caller_one, &host, limits));
+            assert!(limiter.allow(
+                now,
+                RateLimitKind::PrincipalMismatch,
+                &caller_one,
+                &host,
+                limits
+            ));
         }
-        assert!(!limiter.allow(RateLimitKind::PrincipalMismatch, &caller_one, &host, limits));
+        assert!(!limiter.allow(
+            now,
+            RateLimitKind::PrincipalMismatch,
+            &caller_one,
+            &host,
+            limits
+        ));
 
-        assert!(limiter.allow(RateLimitKind::Acquisition, &caller("two"), &host, limits));
+        assert!(limiter.allow(
+            now,
+            RateLimitKind::Acquisition,
+            &caller("two"),
+            &host,
+            limits
+        ));
     }
 
     #[test]
     fn configured_refill_restores_one_token_without_exceeding_burst() {
         let mut limiter = ServiceRateLimiter::new();
+        let start = Instant::now();
         let caller_one = caller("one");
         let host = host("one");
         let limits = ControllerRateLimits {
@@ -216,24 +244,76 @@ mod tests {
             readiness: rate(1, 1),
             principal_mismatch: rate(1, 1),
         };
-        assert!(limiter.allow(RateLimitKind::Acquisition, &caller_one, &host, limits));
-        assert!(limiter.allow(RateLimitKind::Acquisition, &caller_one, &host, limits));
-        assert!(!limiter.allow(RateLimitKind::Acquisition, &caller_one, &host, limits));
-        limiter.advance(Duration::from_secs(1));
-        assert!(limiter.allow(RateLimitKind::Acquisition, &caller_one, &host, limits));
-        assert!(!limiter.allow(RateLimitKind::Acquisition, &caller_one, &host, limits));
+        assert!(limiter.allow(
+            start,
+            RateLimitKind::Acquisition,
+            &caller_one,
+            &host,
+            limits
+        ));
+        assert!(limiter.allow(
+            start,
+            RateLimitKind::Acquisition,
+            &caller_one,
+            &host,
+            limits
+        ));
+        assert!(!limiter.allow(
+            start,
+            RateLimitKind::Acquisition,
+            &caller_one,
+            &host,
+            limits
+        ));
+        let one_second_later = start + std::time::Duration::from_secs(1);
+        assert!(limiter.allow(
+            one_second_later,
+            RateLimitKind::Acquisition,
+            &caller_one,
+            &host,
+            limits
+        ));
+        assert!(!limiter.allow(
+            one_second_later,
+            RateLimitKind::Acquisition,
+            &caller_one,
+            &host,
+            limits
+        ));
     }
 
     #[test]
     fn configured_global_auth_budget_is_enforced_and_refills() {
         let mut limiter = ServiceRateLimiter::new();
+        let start = Instant::now();
         let budget = rate(60, 2);
         for _ in 0..2 {
-            assert!(limiter.allow_global(RateLimitKind::AuthenticationFailure, budget));
+            assert!(limiter.allow_global(start, RateLimitKind::AuthenticationFailure, budget));
         }
-        assert!(!limiter.allow_global(RateLimitKind::AuthenticationFailure, budget));
-        limiter.advance(Duration::from_secs(1));
-        assert!(limiter.allow_global(RateLimitKind::AuthenticationFailure, budget));
-        assert!(!limiter.allow_global(RateLimitKind::AuthenticationFailure, budget));
+        assert!(!limiter.allow_global(start, RateLimitKind::AuthenticationFailure, budget));
+        for _ in 0..32 {
+            assert!(!limiter.allow_global(start, RateLimitKind::AuthenticationFailure, budget));
+        }
+        assert!(
+            limiter.allow(
+                start,
+                RateLimitKind::Acquisition,
+                &caller("still-available"),
+                &host("still-available"),
+                limits(),
+            ),
+            "an exhausted authentication budget must not poison authenticated admission"
+        );
+        let one_second_later = start + std::time::Duration::from_secs(1);
+        assert!(limiter.allow_global(
+            one_second_later,
+            RateLimitKind::AuthenticationFailure,
+            budget
+        ));
+        assert!(!limiter.allow_global(
+            one_second_later,
+            RateLimitKind::AuthenticationFailure,
+            budget
+        ));
     }
 }

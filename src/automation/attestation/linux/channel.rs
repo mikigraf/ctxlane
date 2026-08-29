@@ -23,6 +23,13 @@ const MAX_HARD_FRAME_BYTES: usize = 1_048_576;
 // can be closed before a rights-bearing record is rejected.
 const LINUX_SCM_MAX_FD: usize = 253;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChannelIoError {
+    WouldBlock,
+    Closed,
+    Rejected,
+}
+
 /// A connected Linux record channel whose opener remains pidfd-attested.
 ///
 /// Construction enables and reads back `SO_PASSCRED`. Each receive consumes
@@ -51,18 +58,23 @@ impl<Fd: AsFd> LinuxAuthenticatedChannel<Fd> {
     pub(crate) fn receive_message<'channel>(
         &'channel mut self,
         authority: &PreparedAuthority,
-    ) -> Result<AuthenticatedMessage<'channel>, AttestationError> {
-        self.caller.revalidate(authority)?;
+    ) -> Result<AuthenticatedMessage<'channel>, ChannelIoError> {
+        self.caller
+            .revalidate(authority)
+            .map_err(|_| ChannelIoError::Rejected)?;
         let maximum = usize::try_from(authority.service_limits().max_frame_bytes)
-            .map_err(|_| AttestationError::CallerAuthenticationFailed)?;
+            .map_err(|_| ChannelIoError::Rejected)?;
         let payload = receive_record(&self.socket, self.caller.process_guard.credentials, maximum)?;
-        self.caller.revalidate(authority)?;
+        self.caller
+            .revalidate(authority)
+            .map_err(|_| ChannelIoError::Rejected)?;
         AuthenticatedMessage::new(
             &self.caller,
             payload,
             AuthenticationAssurance::LinuxMessageAuthenticated,
             authority,
         )
+        .map_err(|_| ChannelIoError::Rejected)
     }
 
     /// Send one bounded response record on the already-authenticated channel.
@@ -73,23 +85,41 @@ impl<Fd: AsFd> LinuxAuthenticatedChannel<Fd> {
         &self,
         authority: &PreparedAuthority,
         payload: &[u8],
-    ) -> Result<(), AttestationError> {
+    ) -> Result<(), ChannelIoError> {
         let maximum = usize::try_from(authority.service_limits().max_frame_bytes)
-            .map_err(|_| AttestationError::CallerAuthenticationFailed)?;
+            .map_err(|_| ChannelIoError::Rejected)?;
         if payload.is_empty() || payload.len() > maximum || maximum > MAX_HARD_FRAME_BYTES {
-            return Err(AttestationError::CallerAuthenticationFailed);
+            return Err(ChannelIoError::Rejected);
         }
-        self.caller.revalidate(authority)?;
+        self.caller
+            .revalidate(authority)
+            .map_err(|_| ChannelIoError::Rejected)?;
         let sent = send(
             self.socket.as_fd().as_raw_fd(),
             payload,
             MsgFlags::MSG_NOSIGNAL,
         )
-        .map_err(|_| AttestationError::CallerAuthenticationFailed)?;
+        .map_err(|error| {
+            if error == nix::errno::Errno::EAGAIN {
+                ChannelIoError::WouldBlock
+            } else {
+                ChannelIoError::Rejected
+            }
+        })?;
         if sent != payload.len() {
-            return Err(AttestationError::CallerAuthenticationFailed);
+            return Err(ChannelIoError::Rejected);
         }
-        self.caller.revalidate(authority)
+        self.caller
+            .revalidate(authority)
+            .map_err(|_| ChannelIoError::Rejected)
+    }
+
+    pub(crate) fn subject(&self) -> &crate::automation::contracts::CallerSubject {
+        self.caller.subject()
+    }
+
+    pub(crate) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.socket.as_fd()
     }
 }
 
@@ -112,13 +142,11 @@ fn receive_record<Fd: AsFd>(
     socket: &Fd,
     expected: PeerCredentials,
     maximum: usize,
-) -> Result<Box<[u8]>, AttestationError> {
+) -> Result<Box<[u8]>, ChannelIoError> {
     if maximum == 0 || maximum > MAX_HARD_FRAME_BYTES {
-        return Err(AttestationError::CallerAuthenticationFailed);
+        return Err(ChannelIoError::Rejected);
     }
-    let capacity = maximum
-        .checked_add(1)
-        .ok_or(AttestationError::CallerAuthenticationFailed)?;
+    let capacity = maximum.checked_add(1).ok_or(ChannelIoError::Rejected)?;
     let mut payload = vec![0_u8; capacity];
     let mut ancillary = nix::cmsg_space!(UnixCredentials, [std::os::fd::RawFd; LINUX_SCM_MAX_FD]);
     let mut slices = [IoSliceMut::new(&mut payload)];
@@ -128,14 +156,18 @@ fn receive_record<Fd: AsFd>(
         Some(&mut ancillary),
         MsgFlags::MSG_CMSG_CLOEXEC,
     )
-    .map_err(|_| AttestationError::CallerAuthenticationFailed)?;
+    .map_err(|error| {
+        if error == nix::errno::Errno::EAGAIN {
+            ChannelIoError::WouldBlock
+        } else {
+            ChannelIoError::Rejected
+        }
+    })?;
     let bytes = message.bytes;
     let flags = message.flags;
     let mut credentials = None;
     let mut invalid_ancillary = false;
-    let messages = message
-        .cmsgs()
-        .map_err(|_| AttestationError::CallerAuthenticationFailed)?;
+    let messages = message.cmsgs().map_err(|_| ChannelIoError::Rejected)?;
     for item in messages {
         match item {
             ControlMessageOwned::ScmCredentials(value) => {
@@ -159,7 +191,11 @@ fn receive_record<Fd: AsFd>(
         || invalid_ancillary
         || !credentials.is_some_and(|value| credentials_match(expected, value))
     {
-        return Err(AttestationError::CallerAuthenticationFailed);
+        return if bytes == 0 {
+            Err(ChannelIoError::Closed)
+        } else {
+            Err(ChannelIoError::Rejected)
+        };
     }
     payload.truncate(bytes);
     Ok(payload.into_boxed_slice())

@@ -4,8 +4,12 @@
 //! request to the operator-owned authenticated SEQPACKET service socket. The
 //! service, not this adapter, authenticates the caller and performs dispatch.
 
+#[cfg(any(target_os = "linux", test))]
+use std::io;
 #[cfg(target_os = "linux")]
-use std::io::{self, BufRead, Write};
+use std::io::Write;
+#[cfg(any(feature = "unqualified-automation", target_os = "linux"))]
+use std::path::Path;
 
 #[cfg(feature = "unqualified-automation")]
 use crate::Error;
@@ -18,9 +22,7 @@ use crate::config::AppPaths;
 #[cfg(target_os = "linux")]
 use std::{
     fs,
-    os::fd::{AsRawFd, OwnedFd},
     os::unix::fs::{FileTypeExt, MetadataExt},
-    path::Path,
 };
 
 #[cfg(any(target_os = "linux", test))]
@@ -28,7 +30,7 @@ const RESPONSE_MAX_BYTES: usize = crate::automation::mcp::MAX_RECORD_BYTES;
 
 /// Run the bounded STDIO adapter.
 #[cfg(feature = "unqualified-automation")]
-pub(crate) fn run_mcp_stdio(explicit_root: Option<&std::path::Path>) -> Result<i32> {
+pub(crate) fn run_mcp_stdio(explicit_root: Option<&Path>) -> Result<i32> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = explicit_root;
@@ -77,7 +79,7 @@ pub(crate) fn run_mcp_stdio(explicit_root: Option<&std::path::Path>) -> Result<i
 /// overlong line is still drained before returning so the next request cannot
 /// be confused with its tail.
 #[cfg(any(target_os = "linux", test))]
-fn read_frame(reader: &mut impl std::io::BufRead) -> std::io::Result<Option<Vec<u8>>> {
+fn read_frame(reader: &mut impl io::BufRead) -> io::Result<Option<Vec<u8>>> {
     let cap = RESPONSE_MAX_BYTES.saturating_add(1);
     let mut frame = Vec::with_capacity(cap.min(4096));
     loop {
@@ -125,7 +127,9 @@ pub(crate) struct ServiceSocketSnapshot {
 /// operator-owned, non-group/world-writable directory so that an attacker
 /// cannot race a replacement through the containing pathname.
 #[cfg(target_os = "linux")]
-pub(crate) fn snapshot_service_socket(path: &Path) -> Result<ServiceSocketSnapshot, ()> {
+pub(crate) fn snapshot_service_socket(
+    path: &Path,
+) -> std::result::Result<ServiceSocketSnapshot, ()> {
     let metadata = fs::symlink_metadata(path).map_err(|_| ())?;
     let parent = path.parent().ok_or(())?;
     let parent_metadata = fs::symlink_metadata(parent).map_err(|_| ())?;
@@ -153,19 +157,14 @@ fn request_service(
     path: &Path,
     payload: &[u8],
     expected_id: &crate::automation::mcp::McpRequestId,
-) -> Result<Vec<u8>, ()> {
+) -> std::result::Result<Vec<u8>, ()> {
     let expected_socket = snapshot_service_socket(path)?;
     let uid = rustix::process::geteuid().as_raw();
 
-    let socket: OwnedFd = rustix::net::socket_with(
-        rustix::net::AddressFamily::UNIX,
-        rustix::net::SocketType::SEQPACKET,
-        rustix::net::SocketFlags::CLOEXEC,
-        None,
-    )
-    .map_err(|_| ())?;
-    let address = rustix::net::SocketAddrUnix::new(path).map_err(|_| ())?;
-    rustix::net::connect(&socket, &address).map_err(|_| ())?;
+    let socket = crate::automation::local_transport::connect(
+        path,
+        crate::automation::local_transport::CLIENT_IO_TIMEOUT,
+    )?;
     if snapshot_service_socket(path)? != expected_socket {
         return Err(());
     }
@@ -174,27 +173,16 @@ fn request_service(
         return Err(());
     }
 
-    let sent = nix::sys::socket::send(
-        socket.as_raw_fd(),
+    crate::automation::local_transport::send(
+        &socket,
         payload,
-        nix::sys::socket::MsgFlags::MSG_NOSIGNAL,
-    )
-    .map_err(|_| ())?;
-    if sent != payload.len() {
-        return Err(());
-    }
-
-    let mut response = vec![0_u8; RESPONSE_MAX_BYTES + 1];
-    let received = nix::sys::socket::recv(
-        socket.as_raw_fd(),
-        &mut response,
-        nix::sys::socket::MsgFlags::empty(),
-    )
-    .map_err(|_| ())?;
-    if received == 0 || received > RESPONSE_MAX_BYTES {
-        return Err(());
-    }
-    response.truncate(received);
+        crate::automation::local_transport::CLIENT_IO_TIMEOUT,
+    )?;
+    let response = crate::automation::local_transport::receive(
+        &socket,
+        RESPONSE_MAX_BYTES,
+        crate::automation::local_transport::CLIENT_IO_TIMEOUT,
+    )?;
     validate_response(&response, expected_id)?;
     Ok(response)
 }
@@ -203,7 +191,7 @@ fn request_service(
 fn validate_response(
     payload: &[u8],
     expected_id: &crate::automation::mcp::McpRequestId,
-) -> Result<(), ()> {
+) -> std::result::Result<(), ()> {
     if payload.is_empty()
         || payload.len() > RESPONSE_MAX_BYTES
         || crate::automation::json::validate_unique_document(payload).is_err()

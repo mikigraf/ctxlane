@@ -142,7 +142,7 @@ impl AutomationService {
                     now.wall(),
                 ) {
                     Ok(verified) => verified,
-                    Err(error) => return private_service_error(&request, error),
+                    Err(error) => return private_service_error(&request, error.into()),
                 };
                 let Some(resolver) = self.activation_resolver.as_ref() else {
                     return private_lifecycle_error(&request, StoreError::RecoveryRequired);
@@ -226,6 +226,9 @@ fn private_lifecycle_error(
     request: &PrivateLifecycleRequest,
     error: StoreError,
 ) -> Result<Vec<u8>, ServiceError> {
+    if AutomationService::fatal_channel_error(ServiceError::Store(error)) {
+        return Err(ServiceError::Store(error));
+    }
     let operation = automation_operation(request.operation);
     let error = match request.operation {
         PrivateLifecycleOperation::Renew => error.renew_automation_error(

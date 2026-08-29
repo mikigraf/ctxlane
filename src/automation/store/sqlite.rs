@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::ErrorKind,
+    io::{Seek, Write},
 };
 
 #[cfg(target_os = "linux")]
@@ -60,7 +61,7 @@ pub(super) struct StoreCore {
     pub(super) fail_next_post_terminal_cleanup: bool,
     #[cfg(test)]
     pub(super) fail_next_post_terminal_cleanup_integrity: bool,
-    _service_lock: File,
+    service_lock: File,
     pub(super) service_generation: ServiceClockGeneration,
     pub(super) boot_identity: ServiceStartEvidence,
 }
@@ -165,7 +166,7 @@ impl RecoveringStore {
                 fail_next_post_terminal_cleanup: false,
                 #[cfg(test)]
                 fail_next_post_terminal_cleanup_integrity: false,
-                _service_lock: service_lock,
+                service_lock,
                 service_generation,
                 boot_identity: evidence,
             },
@@ -407,6 +408,27 @@ impl RecoveringStore {
     #[cfg(test)]
     pub(super) const fn test_connection_mut(&mut self) -> &mut Connection {
         &mut self.core.connection
+    }
+}
+
+impl ReadyStore {
+    pub(crate) fn publish_service_lock_record(&mut self, record: &[u8]) -> Result<(), StoreError> {
+        if record.is_empty() || record.len() > 512 {
+            return Err(StoreError::InvalidRequest);
+        }
+        self.core
+            .service_lock
+            .rewind()
+            .map_err(|_| StoreError::UnsafeStorage)?;
+        self.core
+            .service_lock
+            .set_len(0)
+            .map_err(|_| StoreError::UnsafeStorage)?;
+        self.core
+            .service_lock
+            .write_all(record)
+            .and_then(|()| self.core.service_lock.sync_all())
+            .map_err(|_| StoreError::UnsafeStorage)
     }
 }
 

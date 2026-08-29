@@ -3,6 +3,11 @@ use std::{
     fs,
     io::Write,
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -126,7 +131,128 @@ fn adapter_query<'a>(
         environment,
         role: AgentRole::Implementer,
         now,
+        deadline: ProbeDeadline::after(Duration::from_secs(1)),
     }
+}
+
+struct CooperativeStall;
+
+impl ProviderReadinessAdapter for CooperativeStall {
+    fn probe(
+        &self,
+        query: &ProviderReadinessQuery<'_>,
+    ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+        while !query.deadline.expired() {
+            std::thread::park_timeout(query.deadline.remaining().min(Duration::from_millis(1)));
+        }
+        Err(ReadinessRefusal::ProbeTimedOut)
+    }
+}
+
+struct DeadlineIgnoringStall;
+
+impl ProviderReadinessAdapter for DeadlineIgnoringStall {
+    fn probe(
+        &self,
+        _query: &ProviderReadinessQuery<'_>,
+    ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+        std::thread::sleep(Duration::from_millis(200));
+        Err(ReadinessRefusal::InvalidMetadata)
+    }
+}
+
+#[test]
+fn provider_probe_deadline_bounds_a_cooperative_stall() {
+    let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let profile_ref: ProfileRef = id("codex:automation");
+    let environment: EnvironmentName = id("production");
+    let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
+    let query = ProviderReadinessQuery {
+        profile_uid: &profile_uid,
+        profile_ref: &profile_ref,
+        provider: Provider::Codex,
+        auth_mode: AutomationAuthMode::Wif,
+        environment: &environment,
+        role: AgentRole::Implementer,
+        now: &now,
+        deadline: ProbeDeadline::after(Duration::from_millis(5)),
+    };
+    let started = Instant::now();
+    assert_eq!(
+        CooperativeStall.probe(&query),
+        Err(ReadinessRefusal::ProbeTimedOut)
+    );
+    assert!(started.elapsed() < Duration::from_millis(100));
+}
+
+#[test]
+fn bounded_probe_pool_times_out_ignoring_adapters_without_worker_growth() {
+    let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let profile_ref: ProfileRef = id("codex:automation");
+    let environment: EnvironmentName = id("production");
+    let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
+    let adapter: Arc<dyn ProviderReadinessAdapter> = Arc::new(DeadlineIgnoringStall);
+    let started = Instant::now();
+    for _ in 0..8 {
+        let query = ProviderReadinessQuery {
+            profile_uid: &profile_uid,
+            profile_ref: &profile_ref,
+            provider: Provider::Codex,
+            auth_mode: AutomationAuthMode::Wif,
+            environment: &environment,
+            role: AgentRole::Implementer,
+            now: &now,
+            deadline: ProbeDeadline::after(Duration::from_millis(5)),
+        };
+        assert_eq!(
+            probe_with_bounded_executor(Arc::clone(&adapter), &query),
+            Err(ReadinessRefusal::ProbeTimedOut)
+        );
+    }
+    assert!(started.elapsed() < Duration::from_millis(150));
+    assert_eq!(bounded_probe_worker_count(), 4);
+    let (active, queued, peak_active, peak_queued) = bounded_probe_work_snapshot();
+    assert!(active <= 4 && queued <= 8);
+    assert!(peak_active <= 4 && peak_queued <= 8);
+}
+
+#[test]
+fn expired_queued_probe_is_discarded_before_adapter_invocation() {
+    struct CountingAdapter(Arc<AtomicUsize>);
+    impl ProviderReadinessAdapter for CountingAdapter {
+        fn probe(
+            &self,
+            _query: &ProviderReadinessQuery<'_>,
+        ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ReadinessRefusal::InvalidMetadata)
+        }
+    }
+
+    let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let profile_ref: ProfileRef = id("codex:automation");
+    let environment: EnvironmentName = id("production");
+    let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let query = ProviderReadinessQuery {
+        profile_uid: &profile_uid,
+        profile_ref: &profile_ref,
+        provider: Provider::Codex,
+        auth_mode: AutomationAuthMode::Wif,
+        environment: &environment,
+        role: AgentRole::Implementer,
+        now: &now,
+        deadline: ProbeDeadline::after(Duration::from_millis(1)),
+    };
+    std::thread::sleep(Duration::from_millis(2));
+    let job = test_probe_job(Arc::new(CountingAdapter(Arc::clone(&calls))), &query);
+    run_probe_job(job);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn probe_pool_worker_construction_failure_is_fail_closed() {
+    assert!(create_probe_pool(Some(0)).is_err());
 }
 
 fn probe_signed_claims(
@@ -240,6 +366,7 @@ fn fixed_fake_adapter_is_explicit_and_exactly_bound() {
         environment: &environment,
         role: AgentRole::Implementer,
         now: &now,
+        deadline: ProbeDeadline::after(Duration::from_secs(1)),
     };
     assert_eq!(adapter.probe(&query), Ok(evidence));
     let wrong_ref: ProfileRef = id("codex:other");

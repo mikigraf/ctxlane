@@ -479,6 +479,9 @@ fn lifecycle_store_error(
     lease_id: &crate::automation::contracts::LeaseId,
     error: StoreError,
 ) -> Result<Vec<u8>, ServiceError> {
+    if super::AutomationService::fatal_channel_error(ServiceError::Store(error)) {
+        return Err(ServiceError::Store(error));
+    }
     let mut projected = match operation {
         AutomationOperation::LeaseRenew => {
             error.renew_automation_error(Some(client_request_id.clone()), lease_id)
@@ -509,6 +512,9 @@ fn lifecycle_service_error(
     lease_id: &crate::automation::contracts::LeaseId,
     error: ServiceError,
 ) -> Result<Vec<u8>, ServiceError> {
+    if super::AutomationService::fatal_channel_error(error) {
+        return Err(error);
+    }
     let mut projected = match error {
         ServiceError::Store(error) => match operation {
             AutomationOperation::LeaseRenew => {
