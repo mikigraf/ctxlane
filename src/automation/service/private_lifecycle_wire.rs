@@ -65,12 +65,7 @@ impl AutomationService {
             &request.lease,
         ) {
             Ok(Some(receipt)) => {
-                if self
-                    .finish_terminal_harness_if_present(&request, &receipt, now)
-                    .is_err()
-                {
-                    return private_lifecycle_error(&request, StoreError::RecoveryRequired);
-                }
+                self.finish_terminal_harness_if_present(&request, &receipt, now)?;
                 return private_lifecycle_receipt(&request, receipt);
             }
             Ok(None) => {}
@@ -179,12 +174,7 @@ impl AutomationService {
                 }
             }
         };
-        if self
-            .finish_terminal_harness_if_present(&request, &receipt, now)
-            .is_err()
-        {
-            return private_lifecycle_error(&request, StoreError::RecoveryRequired);
-        }
+        self.finish_terminal_harness_if_present(&request, &receipt, now)?;
         private_lifecycle_receipt(&request, receipt)
     }
 
@@ -226,7 +216,7 @@ fn private_lifecycle_error(
     request: &PrivateLifecycleRequest,
     error: StoreError,
 ) -> Result<Vec<u8>, ServiceError> {
-    if AutomationService::fatal_channel_error(ServiceError::Store(error)) {
+    if AutomationService::fatal_channel_error(&ServiceError::Store(error)) {
         return Err(ServiceError::Store(error));
     }
     let operation = automation_operation(request.operation);

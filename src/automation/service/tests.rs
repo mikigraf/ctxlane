@@ -7,6 +7,36 @@ use super::{
 use crate::automation::contracts::AutomationOperation;
 
 #[test]
+fn finalization_attempts_every_item_and_preserves_each_failure() {
+    let mut attempted = Vec::new();
+    let (finished, failures) = super::attempt_all_finalizers([1_u8, 2, 3], |item| {
+        attempted.push(item);
+        match item {
+            1 => Err(ServiceError::Store(
+                crate::automation::store::StoreError::IntegrityCheckFailed,
+            )),
+            2 => Ok(()),
+            _ => Err(ServiceError::Store(
+                crate::automation::store::StoreError::ObservationUnavailable,
+            )),
+        }
+    });
+    assert_eq!(attempted, vec![1, 2, 3]);
+    assert_eq!(finished, vec![2]);
+    assert_eq!(
+        failures.causes(),
+        &[
+            super::error::ServiceFailureCause::Store(
+                crate::automation::store::StoreError::IntegrityCheckFailed,
+            ),
+            super::error::ServiceFailureCause::Store(
+                crate::automation::store::StoreError::ObservationUnavailable,
+            ),
+        ]
+    );
+}
+
+#[test]
 fn parse_request_rejects_malformed_and_unknown_fields() {
     assert_eq!(
         parse_request(b"{ invalid json"),
@@ -85,28 +115,37 @@ fn authenticated_wire_failure_projection_is_automation_error_v1() {
 }
 
 #[test]
-fn deliberate_lifecycle_and_recovery_refusals_are_connection_local() {
+fn deliberate_lifecycle_and_busy_refusals_are_connection_local() {
     assert!(!super::AutomationService::fatal_channel_error(
-        ServiceError::LifecycleMutationUnavailable
+        &ServiceError::LifecycleMutationUnavailable
     ));
     assert!(!super::AutomationService::fatal_channel_error(
-        ServiceError::Store(crate::automation::store::StoreError::RecoveryRequired)
+        &ServiceError::Store(crate::automation::store::StoreError::ServiceBusy)
     ));
 }
 
 #[test]
 fn database_unavailability_and_integrity_failure_are_loop_fatal() {
     assert!(super::AutomationService::fatal_channel_error(
-        ServiceError::Store(crate::automation::store::StoreError::DatabaseUnavailable)
+        &ServiceError::Store(crate::automation::store::StoreError::DatabaseUnavailable)
     ));
     assert!(super::AutomationService::fatal_channel_error(
-        ServiceError::Store(crate::automation::store::StoreError::IntegrityCheckFailed)
+        &ServiceError::Store(crate::automation::store::StoreError::IntegrityCheckFailed)
     ));
     assert!(super::AutomationService::fatal_channel_error(
-        ServiceError::Store(crate::automation::store::StoreError::UnsafeStorage)
+        &ServiceError::Store(crate::automation::store::StoreError::UnsafeStorage)
     ));
     assert!(super::AutomationService::fatal_channel_error(
-        ServiceError::Store(crate::automation::store::StoreError::EntropyUnavailable)
+        &ServiceError::Store(crate::automation::store::StoreError::EntropyUnavailable)
+    ));
+    assert!(super::AutomationService::fatal_channel_error(
+        &ServiceError::Store(crate::automation::store::StoreError::RecoveryRequired)
+    ));
+    assert!(super::AutomationService::fatal_channel_error(
+        &ServiceError::Store(crate::automation::store::StoreError::SpawnUnavailable)
+    ));
+    assert!(super::AutomationService::fatal_channel_error(
+        &ServiceError::Store(crate::automation::store::StoreError::ObservationUnavailable)
     ));
 }
 

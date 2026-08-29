@@ -308,18 +308,24 @@ impl UnboundProcessPidfd {
         let cleanup_pidfd = match self.pidfd.try_clone() {
             Ok(pidfd) => pidfd,
             Err(_) => {
-                let _ = self.terminate_unverified();
-                return Err(ProcessSupervisorError::ObservationUnavailable);
+                return match self.terminate_unverified() {
+                    Ok(()) => Err(ProcessSupervisorError::ObservationUnavailable),
+                    Err(_) => Err(ProcessSupervisorError::TerminationUnavailable),
+                };
             }
         };
         match bind_pidfd(birth, self.pidfd) {
             Ok(inspection) => Ok(inspection),
             Err(error) => {
-                let _ = UnboundProcessPidfd {
+                let cleanup = UnboundProcessPidfd {
                     pidfd: cleanup_pidfd,
                 }
                 .terminate_unverified();
-                Err(error)
+                if cleanup.is_ok() {
+                    Err(error)
+                } else {
+                    Err(ProcessSupervisorError::TerminationUnavailable)
+                }
             }
         }
     }

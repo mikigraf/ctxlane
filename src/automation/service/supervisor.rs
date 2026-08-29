@@ -39,6 +39,7 @@ pub(crate) enum DrainTrigger {
     StopMarker,
     TerminationSignal,
     InternalFailure,
+    OnceComplete,
 }
 
 /// Result of asking a supervisor to begin draining.
@@ -64,9 +65,8 @@ pub(crate) enum SupervisorError {
     SignalRegistration,
 }
 
-/// A finalizer failure leaves the supervisor in [`SupervisorState::Draining`]
-/// so the caller can retry with the same listener, store, and held-harness
-/// ownership.
+/// A finalizer failure preserves resource-retention evidence but still moves
+/// to [`SupervisorState::Stopped`], making the attempt exactly once.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum FinalizationError<E> {
     NotDraining,
@@ -192,9 +192,9 @@ impl ServiceSupervisor {
     ///
     /// The callback owns the concrete store operation and must return only
     /// after all currently held sessions have reached their durable terminal
-    /// state.  On failure no resource-retention bit changes, so recovery can
-    /// retry safely.  A stopped supervisor is idempotent and does not invoke
-    /// the callback a second time.
+    /// state. On failure no resource-retention bit changes, but the supervisor
+    /// stops and never invokes the callback a second time. A stopped
+    /// supervisor is idempotent.
     pub(crate) fn finalize<F, E>(
         &mut self,
         finalize_held_harnesses: F,
@@ -207,12 +207,16 @@ impl ServiceSupervisor {
                 Err(FinalizationError::NotDraining)
             }
             SupervisorState::Draining => {
-                finalize_held_harnesses().map_err(FinalizationError::Failed)?;
                 self.state = SupervisorState::Stopped;
-                self.resources.listener_retained = false;
-                self.resources.store_retained = false;
-                self.resources.held_fixed_harnesses = 0;
-                Ok(FinalizationOutcome::Stopped)
+                match finalize_held_harnesses() {
+                    Ok(()) => {
+                        self.resources.listener_retained = false;
+                        self.resources.store_retained = false;
+                        self.resources.held_fixed_harnesses = 0;
+                        Ok(FinalizationOutcome::Stopped)
+                    }
+                    Err(error) => Err(FinalizationError::Failed(error)),
+                }
             }
             SupervisorState::Stopped => Ok(FinalizationOutcome::AlreadyStopped),
         }
@@ -369,7 +373,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn failed_finalization_retains_recovery_state_and_resources() {
+    fn failed_finalization_is_attempted_exactly_once() {
         let mut supervisor = supervisor();
         assert!(supervisor.mark_ready().is_ok());
         assert!(supervisor.retain_fixed_harness().is_ok());
@@ -380,16 +384,20 @@ mod tests {
 
         let result = supervisor.finalize(|| Err::<(), _>("store unavailable"));
         assert_eq!(result, Err(FinalizationError::Failed("store unavailable")));
-        assert_eq!(supervisor.state(), SupervisorState::Draining);
+        assert_eq!(supervisor.state(), SupervisorState::Stopped);
         assert!(supervisor.resources().listener_retained());
         assert!(supervisor.resources().store_retained());
         assert_eq!(supervisor.resources().held_fixed_harnesses(), 1);
 
+        let mut repeated = false;
         assert_eq!(
-            supervisor.finalize(|| Ok::<_, &str>(())),
-            Ok(FinalizationOutcome::Stopped)
+            supervisor.finalize(|| {
+                repeated = true;
+                Ok::<_, &str>(())
+            }),
+            Ok(FinalizationOutcome::AlreadyStopped)
         );
-        assert_eq!(supervisor.resources().held_fixed_harnesses(), 0);
+        assert!(!repeated, "a failed finalizer must not be invoked twice");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

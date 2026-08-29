@@ -639,22 +639,35 @@ fn supervisor_error(error: SupervisorError) -> ServiceError {
 fn finalize_draining_runtime(
     runtime: &mut LinuxServiceRuntime,
     supervisor: &mut ServiceSupervisor,
-) -> Result<(), ServiceError> {
+) -> Result<(), super::FinalizationFailures> {
     supervisor
         .finalize(|| {
-            let clock = runtime.sample_clock()?;
-            runtime.service.finish_held_fixed_harnesses(&clock)?;
-            if crate::automation::profile_readiness::shutdown_bounded_probe_pool(
+            let mut failures = super::FinalizationFailures::default();
+            match runtime.sample_clock() {
+                Ok(clock) => {
+                    let mut harness_failures = runtime.service.finish_held_fixed_harnesses(&clock);
+                    failures.append(&mut harness_failures);
+                }
+                Err(error) => failures.push(error),
+            }
+            if !crate::automation::profile_readiness::shutdown_bounded_probe_pool(
                 Duration::from_millis(50),
             ) {
+                failures.push(ServiceError::StoreFailed);
+            }
+            if failures.is_empty() {
                 Ok(())
             } else {
-                Err(ServiceError::StoreFailed)
+                Err(failures)
             }
         })
         .map(|_| ())
         .map_err(|error| match error {
-            FinalizationError::NotDraining => ServiceError::InvalidRequest,
+            FinalizationError::NotDraining => {
+                let mut failures = super::FinalizationFailures::default();
+                failures.push(ServiceError::InvalidRequest);
+                failures
+            }
             FinalizationError::Failed(error) => error,
         })
 }
@@ -664,15 +677,11 @@ fn terminate_after_runtime_failure(
     runtime: &mut LinuxServiceRuntime,
     supervisor: &mut ServiceSupervisor,
     primary: ServiceError,
-    finalization_already_attempted: bool,
 ) -> ServiceError {
     let _ = supervisor.request_drain(DrainTrigger::InternalFailure);
-    if finalization_already_attempted {
-        return primary;
-    }
     match finalize_draining_runtime(runtime, supervisor) {
         Ok(()) => primary,
-        Err(finalization) => ServiceError::with_finalization_failure(primary, finalization),
+        Err(finalization) => ServiceError::with_finalization_failures(primary, finalization),
     }
 }
 
@@ -695,7 +704,6 @@ pub(crate) fn start_service(
                 &mut runtime,
                 &mut supervisor,
                 error,
-                false,
             ));
         }
         loop {
@@ -706,7 +714,6 @@ pub(crate) fn start_service(
                         &mut runtime,
                         &mut supervisor,
                         error,
-                        false,
                     ));
                 }
             };
@@ -715,7 +722,6 @@ pub(crate) fn start_service(
                     &mut runtime,
                     &mut supervisor,
                     error,
-                    false,
                 ));
             }
 
@@ -728,7 +734,6 @@ pub(crate) fn start_service(
                         &mut runtime,
                         &mut supervisor,
                         error,
-                        false,
                     ));
                 }
             };
@@ -744,13 +749,8 @@ pub(crate) fn start_service(
             }
 
             if supervisor.state() == SupervisorState::Draining {
-                if let Err(error) = finalize_draining_runtime(&mut runtime, &mut supervisor) {
-                    return Err(terminate_after_runtime_failure(
-                        &mut runtime,
-                        &mut supervisor,
-                        error,
-                        true,
-                    ));
+                if let Err(failures) = finalize_draining_runtime(&mut runtime, &mut supervisor) {
+                    return Err(ServiceError::finalization_failed(failures));
                 }
                 if supervisor.drain_trigger() == Some(DrainTrigger::StopMarker) {
                     let Some(marker) = stop_marker else {
@@ -758,7 +758,6 @@ pub(crate) fn start_service(
                             &mut runtime,
                             &mut supervisor,
                             ServiceError::InvalidRequest,
-                            true,
                         ));
                     };
                     if let Err(error) = remove_stop_marker(&paths.automation_stop_request(), marker)
@@ -767,7 +766,6 @@ pub(crate) fn start_service(
                             &mut runtime,
                             &mut supervisor,
                             error,
-                            true,
                         ));
                     }
                 }
@@ -777,35 +775,12 @@ pub(crate) fn start_service(
             match runtime.drive_connections() {
                 Ok(_) if runtime.once_complete() => {
                     // Once mode owns exactly one accepted OS connection and
-                    // exits after that connection reaches any terminal outcome.
-                    let final_clock = match runtime.sample_clock() {
-                        Ok(clock) => clock,
-                        Err(error) => {
-                            return Err(terminate_after_runtime_failure(
-                                &mut runtime,
-                                &mut supervisor,
-                                error,
-                                false,
-                            ));
-                        }
-                    };
-                    if let Err(error) = runtime.service.finish_held_fixed_harnesses(&final_clock) {
-                        return Err(terminate_after_runtime_failure(
-                            &mut runtime,
-                            &mut supervisor,
-                            error,
-                            true,
-                        ));
-                    }
-                    if !crate::automation::profile_readiness::shutdown_bounded_probe_pool(
-                        Duration::from_millis(50),
-                    ) {
-                        return Err(terminate_after_runtime_failure(
-                            &mut runtime,
-                            &mut supervisor,
-                            ServiceError::StoreFailed,
-                            true,
-                        ));
+                    // exits through the same exactly-once drain/finalizer as
+                    // stop markers, signals, and internal failures.
+                    let _ = supervisor.request_drain(DrainTrigger::OnceComplete);
+                    if let Err(failures) = finalize_draining_runtime(&mut runtime, &mut supervisor)
+                    {
+                        return Err(ServiceError::finalization_failed(failures));
                     }
                     return Ok(());
                 }
@@ -815,7 +790,6 @@ pub(crate) fn start_service(
                         &mut runtime,
                         &mut supervisor,
                         primary,
-                        false,
                     ));
                 }
             }
@@ -885,11 +859,9 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
         if (opened.dev(), opened.ino()) != (lock_metadata.dev(), lock_metadata.ino()) {
             return Ok(ServiceLifecycleStatus::Unsafe);
         }
-        use std::io::Read;
-        let mut record = String::new();
-        if (&mut file).take(513).read_to_string(&mut record).is_err() || record.len() > 512 {
+        let Ok(record) = read_service_lock_record(&mut file) else {
             return Ok(ServiceLifecycleStatus::Unsafe);
-        }
+        };
         let Some(owner) = parse_service_lock_record(&record) else {
             return Ok(ServiceLifecycleStatus::Unsafe);
         };
@@ -944,8 +916,44 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
         {
             return Ok(ServiceLifecycleStatus::Unsafe);
         }
+        let Ok(final_record) = read_service_lock_record(&mut file) else {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        };
+        if !final_owner_identity_matches(
+            &record,
+            &owner,
+            &final_record,
+            read_boot_id().ok().as_deref(),
+            read_process_start_time(owner.pid).ok(),
+        ) {
+            return Ok(ServiceLifecycleStatus::Unsafe);
+        }
         Ok(ServiceLifecycleStatus::Running)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_service_lock_record(file: &mut fs::File) -> Result<String, ()> {
+    use std::io::{Read, Seek};
+
+    file.rewind().map_err(|_| ())?;
+    let mut record = String::new();
+    file.take(513).read_to_string(&mut record).map_err(|_| ())?;
+    (record.len() <= 512).then_some(record).ok_or(())
+}
+
+#[cfg(target_os = "linux")]
+fn final_owner_identity_matches(
+    initial_record: &str,
+    owner: &ServiceLockOwner,
+    final_record: &str,
+    final_boot_id: Option<&str>,
+    final_process_start: Option<u64>,
+) -> bool {
+    final_record == initial_record
+        && parse_service_lock_record(final_record).as_ref() == Some(owner)
+        && final_boot_id == Some(owner.boot_id.as_str())
+        && final_process_start == Some(owner.process_start)
 }
 
 #[cfg(target_os = "linux")]
@@ -1154,6 +1162,41 @@ mod tests {
         assert!(parse_service_lock_record(&format!("{valid}extra=value\n")).is_none());
         assert!(parse_service_lock_record(&valid.replace("pid=42", "pid=not-a-pid")).is_none());
         assert!(parse_service_lock_record(&valid.replace("boot=boot-id\n", "")).is_none());
+    }
+
+    #[test]
+    fn final_owner_validation_rejects_record_boot_and_process_birth_races() {
+        let record =
+            "ctxlane-service-lock/v1\npid=42\nstart=99\nboot=boot-id\nsocket_dev=7\nsocket_ino=8\n";
+        let owner = parse_service_lock_record(record).expect("parse owner");
+        assert!(final_owner_identity_matches(
+            record,
+            &owner,
+            record,
+            Some("boot-id"),
+            Some(99),
+        ));
+        assert!(!final_owner_identity_matches(
+            record,
+            &owner,
+            &record.replace("start=99", "start=100"),
+            Some("boot-id"),
+            Some(99),
+        ));
+        assert!(!final_owner_identity_matches(
+            record,
+            &owner,
+            record,
+            Some("new-boot"),
+            Some(99),
+        ));
+        assert!(!final_owner_identity_matches(
+            record,
+            &owner,
+            record,
+            Some("boot-id"),
+            Some(100),
+        ));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::automation::contracts::{
 
 use super::{CommittedMutation, StoreError};
 
-const STORE_ERRORS: [StoreError; 18] = [
+const STORE_ERRORS: [StoreError; 21] = [
     StoreError::UnsupportedPlatform,
     StoreError::ServiceBusy,
     StoreError::UnsafeStorage,
@@ -17,6 +17,9 @@ const STORE_ERRORS: [StoreError; 18] = [
     StoreError::MigrationChecksumMismatch,
     StoreError::IntegrityCheckFailed,
     StoreError::RecoveryRequired,
+    StoreError::RequestDeadlineExceeded,
+    StoreError::SpawnUnavailable,
+    StoreError::ObservationUnavailable,
     StoreError::InvalidRequest,
     StoreError::IdempotencyConflict,
     StoreError::EntropyUnavailable,

@@ -1,4 +1,5 @@
 use core::str::FromStr;
+use std::time::{Duration, Instant};
 
 use crate::{
     automation::{
@@ -43,6 +44,75 @@ fn clear_failure(store: &super::ReadyStore) {
         .test_connection()
         .execute_batch("DROP TRIGGER temp.fail_acquire_statement;")
         .unwrap_or_else(|error| panic!("drop acquire failure: {error}"));
+}
+
+#[test]
+fn expiry_before_profile_fence_creation_has_no_external_or_durable_effect() {
+    let fixture = Fixture::new();
+    let mut store = fixture.ready();
+    let request = fixture.request("01ARZ3NDEKTSV4RRFFQ69G5FP0");
+    let guard = store
+        .install_request_deadline(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap_or_else(Instant::now),
+        )
+        .unwrap_or_else(|error| panic!("install deadline: {error:?}"));
+
+    assert_eq!(
+        store.begin_acquire(
+            &request,
+            &caller(),
+            &host(),
+            &clock(&store, "2026-08-22T10:00:02Z", 100),
+        ),
+        Err(StoreError::RequestDeadlineExceeded)
+    );
+    assert_eq!(
+        store
+            .clear_request_deadline(&guard)
+            .unwrap_or_else(|error| panic!("clear deadline: {error:?}")),
+        super::RequestDeadlineOutcome::ExpiredBeforeEffect
+    );
+    assert_eq!(row_counts(&store), (0, 0, 0, 0));
+    assert!(!store.core.has_cleanup_deferred());
+    assert!(
+        !profile_automation_fence_presence(&fixture.paths, &request.profile_uid)
+            .unwrap_or_else(|error| panic!("fence presence: {error}"))
+    );
+}
+
+#[test]
+fn second_phase_deadline_veto_clears_retained_fence_and_rolls_back_rows() {
+    let fixture = Fixture::new();
+    let mut store = fixture.ready();
+    let request = fixture.request("01ARZ3NDEKTSV4RRFFQ69G5FP1");
+    let guard = store
+        .install_request_deadline(Instant::now() + Duration::from_millis(250))
+        .unwrap_or_else(|error| panic!("install deadline: {error:?}"));
+    super::request_deadline::test_pause_after_fence_retain_for(Duration::from_millis(500));
+
+    assert_eq!(
+        store.begin_acquire(
+            &request,
+            &caller(),
+            &host(),
+            &clock(&store, "2026-08-22T10:00:02Z", 100),
+        ),
+        Err(StoreError::RequestDeadlineExceeded)
+    );
+    assert_eq!(
+        store
+            .clear_request_deadline(&guard)
+            .unwrap_or_else(|error| panic!("clear deadline: {error:?}")),
+        super::RequestDeadlineOutcome::CommitRefused
+    );
+    assert_eq!(row_counts(&store), (0, 0, 0, 0));
+    assert!(!store.core.has_cleanup_deferred());
+    assert!(
+        !profile_automation_fence_presence(&fixture.paths, &request.profile_uid)
+            .unwrap_or_else(|error| panic!("fence presence: {error}"))
+    );
 }
 
 #[test]

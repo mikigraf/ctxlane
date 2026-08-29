@@ -152,6 +152,7 @@ pub(crate) enum FixedHarnessProcessError {
     Replay,
     SpawnUnavailable,
     ObservationUnavailable,
+    RequestDeadlineExceeded,
     TerminationUnavailable,
 }
 
@@ -338,6 +339,10 @@ pub(crate) fn launch<T: AdmissionToken>(
         // Acquire a pidfd before any fallible post-spawn observation. A
         // qualification failure therefore never needs a raw-PID kill.
         process_supervisor::ensure_pidfd_available().map_err(map_supervisor_error)?;
+        #[cfg(test)]
+        crate::automation::store::test_pause_before_process_spawn();
+        crate::automation::store::check_request_deadline_before_effect()
+            .map_err(|_| FixedHarnessProcessError::RequestDeadlineExceeded)?;
         let mut child = Command::new(&canonical_executable)
             .arg(FIXED_PROVIDER_ARGUMENT)
             .env_clear()
@@ -361,11 +366,10 @@ pub(crate) fn launch<T: AdmissionToken>(
                 // closed after best-effort kill+reap.  Once a pidfd exists,
                 // every subsequent signal uses that pidfd and never falls
                 // back to a raw PID.
-                if child.try_wait().ok().flatten().is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                return Err(map_supervisor_error(error));
+                return Err(cleanup_unbound_child(
+                    &mut child,
+                    map_supervisor_error(error),
+                ));
             }
         };
         let evidence = match collect_evidence(
@@ -377,9 +381,15 @@ pub(crate) fn launch<T: AdmissionToken>(
         ) {
             Ok(evidence) => evidence,
             Err(error) => {
-                let _ = child_pidfd.terminate_unverified();
-                let _ = child.wait();
-                return Err(error);
+                let cleanup = child_pidfd.terminate_unverified();
+                return Err(if cleanup.is_ok() {
+                    reap_proven_exited_child(&mut child, error)
+                } else {
+                    cleanup_unbound_child(
+                        &mut child,
+                        FixedHarnessProcessError::TerminationUnavailable,
+                    )
+                });
             }
         };
 
@@ -407,8 +417,13 @@ pub(crate) fn launch<T: AdmissionToken>(
         })() {
             Ok(terminator) => terminator,
             Err(error) => {
-                let _ = child.wait();
-                return Err(error);
+                return Err(
+                    if error == FixedHarnessProcessError::TerminationUnavailable {
+                        cleanup_unbound_child(&mut child, error)
+                    } else {
+                        reap_proven_exited_child(&mut child, error)
+                    },
+                );
             }
         };
 
@@ -420,6 +435,49 @@ pub(crate) fn launch<T: AdmissionToken>(
             exit: None,
             terminator: Some(terminator),
         })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_proven_exited_child(
+    child: &mut std::process::Child,
+    original: FixedHarnessProcessError,
+) -> FixedHarnessProcessError {
+    bounded_reap(child).map_or(FixedHarnessProcessError::ObservationUnavailable, |()| {
+        original
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_unbound_child(
+    child: &mut std::process::Child,
+    original: FixedHarnessProcessError,
+) -> FixedHarnessProcessError {
+    match child.try_wait() {
+        Ok(Some(_)) => original,
+        Ok(None) => {
+            if child.kill().is_err() {
+                return FixedHarnessProcessError::TerminationUnavailable;
+            }
+            bounded_reap(child).map_or(FixedHarnessProcessError::TerminationUnavailable, |()| {
+                original
+            })
+        }
+        Err(_) => FixedHarnessProcessError::ObservationUnavailable,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bounded_reap(child: &mut std::process::Child) -> Option<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Some(()),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            Ok(None) | Err(_) => return None,
+        }
     }
 }
 
@@ -876,6 +934,27 @@ mod tests {
         process
             .cancel()
             .unwrap_or_else(|error| panic!("cancel failed: {error:?}"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unbound_child_cleanup_is_bounded_and_reaps_the_child() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap_or_else(|error| panic!("spawn cleanup fixture: {error}"));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            cleanup_unbound_child(&mut child, FixedHarnessProcessError::ObservationUnavailable,),
+            FixedHarnessProcessError::ObservationUnavailable
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
+        assert!(
+            child
+                .try_wait()
+                .unwrap_or_else(|error| panic!("observe cleanup fixture: {error}"))
+                .is_some()
+        );
     }
 
     #[cfg(target_os = "linux")]

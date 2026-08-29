@@ -9,7 +9,7 @@ use crate::automation::{
     store::StoreError,
 };
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub(crate) enum ServiceError {
     #[error("the request payload is invalid")]
     InvalidPayload,
@@ -36,8 +36,10 @@ pub(crate) enum ServiceError {
     )]
     FatalDrainFailed {
         primary: ServiceFailureCause,
-        finalization: ServiceFailureCause,
+        finalization: FinalizationFailures,
     },
+    #[error("service finalization failed: {finalization:?}")]
+    FinalizationFailed { finalization: FinalizationFailures },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +56,34 @@ pub(crate) enum ServiceFailureCause {
     UnsupportedPlatform,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FinalizationFailures {
+    causes: Vec<ServiceFailureCause>,
+}
+
+impl FinalizationFailures {
+    pub(crate) fn from_causes(causes: Vec<ServiceFailureCause>) -> Self {
+        Self { causes }
+    }
+
+    pub(crate) fn push(&mut self, error: ServiceError) {
+        self.causes.push(error.into());
+    }
+
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        self.causes.append(&mut other.causes);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.causes.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn causes(&self) -> &[ServiceFailureCause] {
+        &self.causes
+    }
+}
+
 impl From<ServiceError> for ServiceFailureCause {
     fn from(error: ServiceError) -> Self {
         match error {
@@ -68,16 +98,28 @@ impl From<ServiceError> for ServiceFailureCause {
             ServiceError::CallerUnauthenticated => Self::CallerUnauthenticated,
             ServiceError::UnsupportedPlatform => Self::UnsupportedPlatform,
             ServiceError::FatalDrainFailed { primary, .. } => primary,
+            ServiceError::FinalizationFailed { finalization } => finalization
+                .causes
+                .into_iter()
+                .next()
+                .unwrap_or(Self::StoreFailed),
         }
     }
 }
 
 impl ServiceError {
-    pub(crate) fn with_finalization_failure(primary: Self, finalization: Self) -> Self {
+    pub(crate) fn with_finalization_failures(
+        primary: Self,
+        finalization: FinalizationFailures,
+    ) -> Self {
         Self::FatalDrainFailed {
             primary: primary.into(),
-            finalization: finalization.into(),
+            finalization,
         }
+    }
+
+    pub(crate) fn finalization_failed(finalization: FinalizationFailures) -> Self {
+        Self::FinalizationFailed { finalization }
     }
 }
 
@@ -106,9 +148,10 @@ impl ServiceError {
             Self::RateLimited => AutomationErrorCode::RateLimited,
             Self::ProofInvalid => AutomationErrorCode::CallerUnauthorized,
             Self::CallerUnauthenticated => AutomationErrorCode::CallerUnauthenticated,
-            Self::StoreFailed | Self::LifecycleMutationUnavailable => {
-                AutomationErrorCode::StoreUnavailable
-            }
+            Self::StoreFailed
+            | Self::LifecycleMutationUnavailable
+            | Self::FatalDrainFailed { .. }
+            | Self::FinalizationFailed { .. } => AutomationErrorCode::StoreUnavailable,
             Self::Store(error) => {
                 if operation == AutomationOperation::LeaseAcquire {
                     return error.acquire_automation_error(client_request_id);
@@ -120,7 +163,6 @@ impl ServiceError {
             // ID, so keep this boundary explicitly closed rather than exposing
             // a non-idempotent terminal mutator through MCP.
             Self::UnsupportedPlatform => AutomationErrorCode::UnsupportedPlatform,
-            Self::FatalDrainFailed { .. } => AutomationErrorCode::StoreUnavailable,
         };
 
         AutomationError {
@@ -251,15 +293,21 @@ mod tests {
 
     #[test]
     fn fatal_drain_failure_preserves_both_store_causes() {
-        let combined = ServiceError::with_finalization_failure(
+        let combined = ServiceError::with_finalization_failures(
             ServiceError::Store(StoreError::DatabaseUnavailable),
-            ServiceError::Store(StoreError::IntegrityCheckFailed),
+            FinalizationFailures::from_causes(vec![
+                ServiceFailureCause::Store(StoreError::IntegrityCheckFailed),
+                ServiceFailureCause::Store(StoreError::ObservationUnavailable),
+            ]),
         );
         assert_eq!(
             combined,
             ServiceError::FatalDrainFailed {
                 primary: ServiceFailureCause::Store(StoreError::DatabaseUnavailable),
-                finalization: ServiceFailureCause::Store(StoreError::IntegrityCheckFailed),
+                finalization: FinalizationFailures::from_causes(vec![
+                    ServiceFailureCause::Store(StoreError::IntegrityCheckFailed),
+                    ServiceFailureCause::Store(StoreError::ObservationUnavailable),
+                ]),
             }
         );
     }

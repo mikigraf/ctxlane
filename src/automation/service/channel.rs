@@ -41,18 +41,25 @@ pub(super) enum DispatchDecision<T, E> {
     Fatal(E),
 }
 
-pub(super) fn decide_dispatch<T, E>(
-    deadline_vetoed: bool,
+pub(super) fn decide_dispatch<T>(
+    deadline_outcome: crate::automation::store::RequestDeadlineOutcome,
     deadline: RequestDeadline,
     now: Instant,
-    result: Result<T, E>,
-) -> DispatchDecision<T, E> {
-    if deadline_vetoed {
-        return DispatchDecision::Close;
-    }
+    result: Result<T, super::ServiceError>,
+) -> DispatchDecision<T, super::ServiceError> {
     match result {
+        Err(super::ServiceError::Store(
+            crate::automation::store::StoreError::RequestDeadlineExceeded,
+        )) if deadline_outcome != crate::automation::store::RequestDeadlineOutcome::Current => {
+            DispatchDecision::Close
+        }
         Err(error) => DispatchDecision::Fatal(error),
-        Ok(_) if now >= deadline.instant() => DispatchDecision::Close,
+        Ok(_)
+            if deadline_outcome != crate::automation::store::RequestDeadlineOutcome::Current
+                || now >= deadline.instant() =>
+        {
+            DispatchDecision::Close
+        }
         Ok(response) => DispatchDecision::Respond(response),
     }
 }
@@ -470,12 +477,67 @@ mod tests {
     fn coincident_fatal_dispatch_error_is_never_masked_by_clock_expiry() {
         let deadline = RequestDeadline::at(Instant::now());
         assert_eq!(
-            decide_dispatch::<(), _>(false, deadline, Instant::now(), Err("database unavailable"),),
-            DispatchDecision::Fatal("database unavailable")
+            decide_dispatch::<()>(
+                crate::automation::store::RequestDeadlineOutcome::Current,
+                deadline,
+                Instant::now(),
+                Err(super::super::ServiceError::Store(
+                    crate::automation::store::StoreError::DatabaseUnavailable,
+                )),
+            ),
+            DispatchDecision::Fatal(super::super::ServiceError::Store(
+                crate::automation::store::StoreError::DatabaseUnavailable,
+            ))
         );
         assert_eq!(
-            decide_dispatch::<(), _>(true, deadline, Instant::now(), Err("commit hook refusal"),),
+            decide_dispatch::<()>(
+                crate::automation::store::RequestDeadlineOutcome::CommitRefused,
+                deadline,
+                Instant::now(),
+                Err(super::super::ServiceError::Store(
+                    crate::automation::store::StoreError::DatabaseUnavailable,
+                )),
+            ),
+            DispatchDecision::Fatal(super::super::ServiceError::Store(
+                crate::automation::store::StoreError::DatabaseUnavailable,
+            ))
+        );
+        assert_eq!(
+            decide_dispatch::<()>(
+                crate::automation::store::RequestDeadlineOutcome::CommitRefused,
+                deadline,
+                Instant::now(),
+                Err(super::super::ServiceError::Store(
+                    crate::automation::store::StoreError::RequestDeadlineExceeded,
+                )),
+            ),
             DispatchDecision::Close
+        );
+        assert_eq!(
+            decide_dispatch::<()>(
+                crate::automation::store::RequestDeadlineOutcome::CommitRefused,
+                deadline,
+                Instant::now(),
+                Err(super::super::ServiceError::Store(
+                    crate::automation::store::StoreError::IntegrityCheckFailed,
+                )),
+            ),
+            DispatchDecision::Fatal(super::super::ServiceError::Store(
+                crate::automation::store::StoreError::IntegrityCheckFailed,
+            ))
+        );
+        assert_eq!(
+            decide_dispatch::<()>(
+                crate::automation::store::RequestDeadlineOutcome::ExpiredBeforeEffect,
+                deadline,
+                Instant::now(),
+                Err(super::super::ServiceError::Store(
+                    crate::automation::store::StoreError::DatabaseUnavailable,
+                )),
+            ),
+            DispatchDecision::Fatal(super::super::ServiceError::Store(
+                crate::automation::store::StoreError::DatabaseUnavailable,
+            ))
         );
     }
 
@@ -484,12 +546,22 @@ mod tests {
         let now = Instant::now();
         let deadline = RequestDeadline::at(now);
         assert_eq!(
-            decide_dispatch(false, deadline, now, Ok::<_, ()>(vec![1_u8])),
+            decide_dispatch(
+                crate::automation::store::RequestDeadlineOutcome::Current,
+                deadline,
+                now,
+                Ok(vec![1_u8]),
+            ),
             DispatchDecision::Close
         );
         let future = RequestDeadline::at(now + Duration::from_secs(1));
         assert_eq!(
-            decide_dispatch(false, future, now, Ok::<_, ()>(vec![1_u8])),
+            decide_dispatch(
+                crate::automation::store::RequestDeadlineOutcome::Current,
+                future,
+                now,
+                Ok(vec![1_u8]),
+            ),
             DispatchDecision::Respond(vec![1_u8])
         );
     }

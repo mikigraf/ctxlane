@@ -19,6 +19,8 @@ fn fatal_execution_store_errors_preserve_the_original_classification() {
         crate::automation::store::StoreError::DatabaseUnavailable,
         crate::automation::store::StoreError::UnsafeStorage,
         crate::automation::store::StoreError::IntegrityCheckFailed,
+        crate::automation::store::StoreError::SpawnUnavailable,
+        crate::automation::store::StoreError::ObservationUnavailable,
     ] {
         assert_eq!(execution_store_error(error), ServiceError::Store(error));
     }

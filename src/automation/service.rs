@@ -17,7 +17,7 @@ pub(crate) use self::activation::ResolvedActivation;
 use self::activation::{
     AutomationActivationResolver, ProviderReadinessActivationResolver, readiness_refusal,
 };
-pub(crate) use self::error::ServiceError;
+pub(crate) use self::error::{FinalizationFailures, ServiceError};
 pub(crate) use self::observability::ServiceObservabilitySnapshot;
 use self::rate_limit::{RateLimitKind, ServiceRateLimiter};
 #[cfg(all(test, target_os = "linux"))]
@@ -84,6 +84,21 @@ pub(crate) fn encode_automation_error(error: &AutomationError) -> Result<Vec<u8>
     serde_json::to_vec(error).map_err(|_| ServiceError::StoreFailed)
 }
 
+fn attempt_all_finalizers<K: Clone>(
+    items: impl IntoIterator<Item = K>,
+    mut finalize: impl FnMut(K) -> Result<(), ServiceError>,
+) -> (Vec<K>, FinalizationFailures) {
+    let mut finished = Vec::new();
+    let mut failures = FinalizationFailures::default();
+    for item in items {
+        match finalize(item.clone()) {
+            Ok(()) => finished.push(item),
+            Err(error) => failures.push(error),
+        }
+    }
+    (finished, failures)
+}
+
 /// Send one bounded execution-admission request over the private local
 /// channel.  The receiver authenticates the caller from Linux kernel record
 /// credentials; this helper never turns a lease ID into a local capability.
@@ -110,9 +125,11 @@ pub(crate) fn wire_from_lease_acquire_outcome(
     }
 }
 impl AutomationService {
-    fn fatal_channel_error(error: ServiceError) -> bool {
+    fn fatal_channel_error(error: &ServiceError) -> bool {
         match error {
-            ServiceError::StoreFailed => true,
+            ServiceError::StoreFailed
+            | ServiceError::FatalDrainFailed { .. }
+            | ServiceError::FinalizationFailed { .. } => true,
             ServiceError::Store(error) => !matches!(
                 error,
                 crate::automation::store::StoreError::InvalidRequest
@@ -120,7 +137,7 @@ impl AutomationService {
                     | crate::automation::store::StoreError::InvalidTransition
                     | crate::automation::store::StoreError::LeaseNotFound
                     | crate::automation::store::StoreError::ConcurrentMutation
-                    | crate::automation::store::StoreError::RecoveryRequired
+                    | crate::automation::store::StoreError::ServiceBusy
             ),
             _ => false,
         }
@@ -329,20 +346,20 @@ impl AutomationService {
     pub(crate) fn finish_held_fixed_harnesses(
         &mut self,
         now: &ClockSample,
-    ) -> Result<(), ServiceError> {
+    ) -> FinalizationFailures {
         let lease_ids: Vec<_> = self.held_fixed_harnesses.keys().cloned().collect();
-        for lease_id in lease_ids {
-            let result = {
-                let held = self
-                    .held_fixed_harnesses
-                    .get_mut(&lease_id)
-                    .ok_or(ServiceError::StoreFailed)?;
-                self.store.finish_fixed_harness(held, now)
+        let (finished, failures) = attempt_all_finalizers(lease_ids, |lease_id| {
+            let Some(held) = self.held_fixed_harnesses.get_mut(&lease_id) else {
+                return Err(ServiceError::StoreFailed);
             };
-            result.map_err(ServiceError::from)?;
+            self.store
+                .finish_fixed_harness(held, now)
+                .map_err(ServiceError::Store)
+        });
+        for lease_id in finished {
             self.held_fixed_harnesses.remove(&lease_id);
         }
-        Ok(())
+        failures
     }
 
     /// Finalize one harness after its lease has already reached a terminal
@@ -358,9 +375,9 @@ impl AutomationService {
         let Some(held) = self.held_fixed_harnesses.get_mut(lease_id) else {
             return Ok(());
         };
-        self.store.finish_fixed_harness(held, now).map_err(|_| {
-            ServiceError::Store(crate::automation::store::StoreError::RecoveryRequired)
-        })?;
+        self.store
+            .finish_fixed_harness(held, now)
+            .map_err(ServiceError::from)?;
         self.held_fixed_harnesses.remove(lease_id);
         Ok(())
     }
@@ -730,9 +747,9 @@ impl AutomationService {
             .map(|request| request.client_request_id);
         let outcome = self.acquire_response_from_authenticated_message(message, now);
         if let Err(error) = &outcome
-            && Self::fatal_channel_error(*error)
+            && Self::fatal_channel_error(error)
         {
-            return Err(*error);
+            return Err(error.clone());
         }
         wire_from_lease_acquire_outcome(outcome, client_request_id)
     }
@@ -751,7 +768,7 @@ impl AutomationService {
     pub(crate) fn clear_request_deadline(
         &self,
         guard: &crate::automation::store::RequestDeadlineGuard,
-    ) -> Result<bool, ServiceError> {
+    ) -> Result<crate::automation::store::RequestDeadlineOutcome, ServiceError> {
         self.store.clear_request_deadline(guard).map_err(Into::into)
     }
 
@@ -764,7 +781,7 @@ impl AutomationService {
         if crate::automation::private_lifecycle::is_private_lifecycle_frame(message.payload()) {
             return match self.private_lifecycle_wire_from_authenticated_message(message, now) {
                 Ok(response) => Ok(response),
-                Err(error) if Self::fatal_channel_error(error) => Err(error),
+                Err(error) if Self::fatal_channel_error(&error) => Err(error),
                 Err(_) => Ok(Vec::new()),
             };
         }
@@ -776,7 +793,7 @@ impl AutomationService {
                 now,
             ) {
                 Ok(response) => Ok(response),
-                Err(error) if Self::fatal_channel_error(error) => Err(error),
+                Err(error) if Self::fatal_channel_error(&error) => Err(error),
                 Err(error) => {
                     let request_id = execution::request_id_from_payload(message.payload())
                         .ok()
@@ -790,7 +807,7 @@ impl AutomationService {
         if crate::automation::mcp::is_mcp_frame(message.payload()) {
             return match mcp::mcp_wire_from_authenticated_message(self, message, now) {
                 Ok(response) => Ok(response),
-                Err(error) if Self::fatal_channel_error(error) => Err(error),
+                Err(error) if Self::fatal_channel_error(&error) => Err(error),
                 Err(_) => Ok(crate::automation::mcp::handle_service_failure(
                     message.payload(),
                 )),
@@ -798,7 +815,7 @@ impl AutomationService {
         }
         match self.acquire_wire_from_authenticated_message(message, now) {
             Ok(response) => Ok(response),
-            Err(error) if Self::fatal_channel_error(error) => Err(error),
+            Err(error) if Self::fatal_channel_error(&error) => Err(error),
             Err(error) => encode_automation_error(
                 &error.automation_error(AutomationOperation::LeaseAcquire, None),
             ),

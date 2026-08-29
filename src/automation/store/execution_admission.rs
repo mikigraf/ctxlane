@@ -165,6 +165,9 @@ impl super::ReadyStore {
             .map(|exit| exit.is_some())
             .map_err(|error| match error {
                 FixedHarnessProcessError::TerminationUnavailable => StoreError::DatabaseUnavailable,
+                FixedHarnessProcessError::ObservationUnavailable => {
+                    StoreError::ObservationUnavailable
+                }
                 _ => StoreError::InvalidTransition,
             })
     }
@@ -414,6 +417,8 @@ mod tests {
     use crate::automation::lease::{ClockSample, MonotonicMoment, ServiceClockGeneration};
     use crate::automation::policy::{EffectivePolicy, test_support::effective_policy};
     use crate::model::AutomationConcurrencyMode;
+    #[cfg(target_os = "linux")]
+    use std::time::{Duration, Instant};
 
     struct TestParts {
         lease_id: LeaseId,
@@ -629,6 +634,82 @@ mod tests {
         }
 
         (store, lease_id, held)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expiry_immediately_before_spawn_launches_nothing_and_aborts_the_journal() {
+        let fixture = Fixture::new();
+        let mut store = fixture.ready();
+        let request = fixture.request("01ARZ3NDEKTSV4RRFFQ69G5FEB");
+        let authenticated_caller = caller();
+        let authenticated_host = host();
+        let (lease_id, requested_version) = begin(&mut store, &request, 100);
+        let policy = effective_policy(
+            &request,
+            &authenticated_caller,
+            &authenticated_host,
+            AutomationConcurrencyMode::Exclusive,
+            IsolationClassification::CredentialIsolated,
+            None,
+            [3, 4, 5, 6],
+        );
+        let control = super::super::AuthenticatedRequestControl::new(
+            &lease_id,
+            requested_version,
+            &authenticated_caller,
+            &authenticated_host,
+        );
+        store
+            .activate_requested(
+                &control,
+                &policy,
+                resolution('1', IsolationClassification::CredentialIsolated),
+                &clock(&store, "2026-08-22T10:00:03Z", 101),
+            )
+            .unwrap_or_else(|error| panic!("activate: {error:?}"));
+
+        let guard = store
+            .install_request_deadline(Instant::now() + Duration::from_millis(250))
+            .unwrap_or_else(|error| panic!("install deadline: {error:?}"));
+        super::super::test_pause_before_process_spawn_for(Duration::from_millis(500));
+        let execution_request_id = ExecutionRequestId::parse("exec-expired-before-spawn")
+            .unwrap_or_else(|error| panic!("execution request id: {error}"));
+        let generation = store.service_clock_generation();
+        assert!(matches!(
+            store.admit_fixed_harness_session_authenticated(
+                &lease_id,
+                &authenticated_caller,
+                &authenticated_host,
+                &policy,
+                generation,
+                &clock(&store, "2026-08-22T10:00:04Z", 102),
+                &execution_request_id,
+            ),
+            Err(StoreError::RequestDeadlineExceeded)
+        ));
+        assert_eq!(
+            store
+                .clear_request_deadline(&guard)
+                .unwrap_or_else(|error| panic!("clear deadline: {error:?}")),
+            super::super::RequestDeadlineOutcome::ExpiredBeforeEffect
+        );
+
+        let (lease_status, process_state, session_state): (String, String, String) = store
+            .test_connection()
+            .query_row(
+                "SELECT l.status, p.state, s.state
+                 FROM leases l
+                 JOIN lease_processes p ON p.lease_id = l.lease_id
+                 JOIN lease_sessions s ON s.lease_id = l.lease_id
+                 WHERE l.lease_id = ?1",
+                [lease_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap_or_else(|error| panic!("aborted graph: {error}"));
+        assert_eq!(lease_status, "REVOKED");
+        assert_eq!(process_state, "EXITED");
+        assert_eq!(session_state, "CLOSED");
     }
 
     #[cfg(target_os = "linux")]

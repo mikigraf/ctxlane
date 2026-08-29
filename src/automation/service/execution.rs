@@ -319,7 +319,16 @@ fn start_for_service(
         )
         .map_err(execution_store_error)?;
     match admission {
-        crate::automation::store::FixedHarnessAdmission::Started(held) => {
+        crate::automation::store::FixedHarnessAdmission::Started(mut held) => {
+            if let Err(expired) = crate::automation::store::check_request_deadline_before_effect() {
+                let cleanup = crate::automation::store::compensate_expired_request(|| {
+                    service.store.finish_fixed_harness(&mut held, now)
+                });
+                return match cleanup {
+                    Ok(()) => Err(ServiceError::Store(expired)),
+                    Err(error) => Err(ServiceError::Store(error)),
+                };
+            }
             debug_assert!(!service.held_fixed_harnesses.contains_key(&request.lease_id));
             service
                 .held_fixed_harnesses
@@ -356,7 +365,7 @@ pub(super) fn refusal_for_service(
     ) {
         Ok(inspection) => inspection,
         Err(error) => {
-            if AutomationService::fatal_channel_error(ServiceError::Store(error)) {
+            if AutomationService::fatal_channel_error(&ServiceError::Store(error)) {
                 return Err(ServiceError::Store(error));
             }
             return Ok(error.inspect_automation_error(None, &request.lease_id).code);
@@ -385,7 +394,7 @@ pub(super) fn refusal_for_service(
         now.wall(),
     ) {
         Ok(readiness) => readiness,
-        Err(error) if AutomationService::fatal_channel_error(error) => return Err(error),
+        Err(error) if AutomationService::fatal_channel_error(&error) => return Err(error),
         Err(_) => return Ok(AutomationErrorCode::ProfileNotReady),
     };
     if !readiness.ready {

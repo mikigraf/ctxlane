@@ -168,7 +168,7 @@ fn handle_lease_inspect(
             serde_json::to_vec(&response).map_err(|_| ServiceError::StoreFailed)?
         }
         Err(error) => {
-            if super::AutomationService::fatal_channel_error(ServiceError::Store(error)) {
+            if super::AutomationService::fatal_channel_error(&ServiceError::Store(error)) {
                 return Err(ServiceError::Store(error));
             }
             let response = McpErrorResponse::redacted(
@@ -197,7 +197,7 @@ fn handle_lease_acquire(
             serde_json::to_vec(&response).map_err(|_| ServiceError::StoreFailed)
         }
         Err(error) => {
-            if super::AutomationService::fatal_channel_error(error) {
+            if super::AutomationService::fatal_channel_error(&error) {
                 return Err(error);
             }
             let automation_error = error.automation_error(
@@ -485,7 +485,7 @@ fn lifecycle_store_error(
     lease_id: &crate::automation::contracts::LeaseId,
     error: StoreError,
 ) -> Result<Vec<u8>, ServiceError> {
-    if super::AutomationService::fatal_channel_error(ServiceError::Store(error)) {
+    if super::AutomationService::fatal_channel_error(&ServiceError::Store(error)) {
         return Err(ServiceError::Store(error));
     }
     let mut projected = match operation {
@@ -518,9 +518,11 @@ fn lifecycle_service_error(
     lease_id: &crate::automation::contracts::LeaseId,
     error: ServiceError,
 ) -> Result<Vec<u8>, ServiceError> {
-    if super::AutomationService::fatal_channel_error(error) {
+    if super::AutomationService::fatal_channel_error(&error) {
         return Err(error);
     }
+    let idempotency_conflict =
+        matches!(error, ServiceError::Store(StoreError::IdempotencyConflict));
     let mut projected = match error {
         ServiceError::Store(error) => match operation {
             AutomationOperation::LeaseRenew => {
@@ -536,7 +538,7 @@ fn lifecycle_service_error(
         },
         error => error.automation_error(operation, Some(client_request_id.clone())),
     };
-    if matches!(error, ServiceError::Store(StoreError::IdempotencyConflict)) {
+    if idempotency_conflict {
         projected.lease_id = None;
     }
     let response = McpErrorResponse::redacted(Some(request_id.clone()), projected);

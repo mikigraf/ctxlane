@@ -20,9 +20,9 @@ use crate::{
     config::{
         AppPaths, MetadataStore, ProfileAutomationDeferredFenceGuard,
         ProfileAutomationFenceBusyGuard, ProfileAutomationFenceGuard,
-        ProfileAutomationFencePreparation, ProfileFenceRefusal, ensure_secure_directory,
-        prepare_profile_automation_fence, recover_profile_automation_fences,
-        validate_profile_automation_fence_profile,
+        ProfileAutomationFencePreparation, ProfileAutomationFenceUpgrade, ProfileFenceRefusal,
+        ensure_secure_directory, prepare_profile_automation_fence,
+        recover_profile_automation_fences, validate_profile_automation_fence_profile,
     },
     model::{InstallationUid, ProfileId},
 };
@@ -423,7 +423,7 @@ impl ReadyStore {
     pub(crate) fn clear_request_deadline(
         &self,
         guard: &super::RequestDeadlineGuard,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<super::RequestDeadlineOutcome, StoreError> {
         super::request_deadline::clear(&self.core.connection, guard)
             .map_err(|_| StoreError::DatabaseUnavailable)
     }
@@ -567,6 +567,7 @@ impl ReadyStore {
                 fence_store_error(error)
             })?
         } else {
+            super::request_deadline::check_external_effect()?;
             match prepare_profile_automation_fence(
                 &metadata,
                 &self.core.installation_uid,
@@ -577,16 +578,32 @@ impl ReadyStore {
             .map_err(fence_store_error)?
             {
                 ProfileAutomationFencePreparation::Prepared(guard) => {
+                    if let Err(expired) = super::request_deadline::check_external_effect() {
+                        return Err(clean_unretained_deadline_fence(
+                            &mut self.core,
+                            request.profile_uid.clone(),
+                            guard,
+                            expired,
+                        ));
+                    }
                     if let Err(error) = self.core.retain_fence(request.profile_uid.clone(), guard) {
                         self.core.latch_profile_cleanup(request.profile_uid.clone());
                         return Err(error);
                     }
                     created_fence = true;
+                    #[cfg(test)]
+                    super::request_deadline::test_pause_after_fence_retain();
                     None
                 }
                 ProfileAutomationFencePreparation::Refused(refusal) => Some(refusal),
                 ProfileAutomationFencePreparation::Busy => return Err(StoreError::ServiceBusy),
                 ProfileAutomationFencePreparation::CleanupBusy(guard) => {
+                    if super::request_deadline::check_external_effect().is_err() {
+                        self.core
+                            .retain_busy_fence(request.profile_uid.clone(), guard);
+                        self.core.latch_profile_cleanup(request.profile_uid.clone());
+                        return Err(StoreError::RecoveryRequired);
+                    }
                     self.core
                         .retain_busy_fence(request.profile_uid.clone(), guard);
                     return Err(StoreError::ServiceBusy);
@@ -615,6 +632,19 @@ impl ReadyStore {
         let second = match second {
             Ok(second) => second,
             Err(error) => {
+                if error == StoreError::RequestDeadlineExceeded && created_fence {
+                    let cleanup = super::request_deadline::compensate(|| {
+                        self.core.try_clear_profile_fence(&request.profile_uid)
+                    });
+                    return match cleanup {
+                        Ok(true) => Err(error),
+                        Ok(false) | Err(StoreError::ServiceBusy | StoreError::RecoveryRequired) => {
+                            self.core.latch_profile_cleanup(request.profile_uid.clone());
+                            Err(StoreError::RecoveryRequired)
+                        }
+                        Err(cleanup) => Err(cleanup),
+                    };
+                }
                 if commit_attempted {
                     self.core.latch_profile_cleanup(request.profile_uid.clone());
                 } else if created_fence
@@ -679,7 +709,7 @@ impl ReadyStore {
         let outcome = outcome_from_loaded(replay.loaded)?;
         transaction
             .commit()
-            .map_err(|_| StoreError::DatabaseUnavailable)?;
+            .map_err(super::request_deadline::map_commit_error)?;
         match status {
             LeaseStatus::Requested => self.core.validate_lease_fence(&snapshot)?,
             LeaseStatus::Active | LeaseStatus::Renewing | LeaseStatus::Error => {
@@ -910,11 +940,37 @@ fn persist_acquire_second_phase(
     *commit_attempted = true;
     transaction
         .commit()
-        .map_err(|_| StoreError::DatabaseUnavailable)?;
+        .map_err(super::request_deadline::map_commit_error)?;
     Ok(AcquireSecondPhase::Inserted {
         result: BeginAcquireResult::new(outcome, false, row_version),
         lease_id,
     })
+}
+
+fn clean_unretained_deadline_fence(
+    core: &mut StoreCore,
+    profile_uid: crate::automation::contracts::ProfileUid,
+    guard: ProfileAutomationFenceGuard,
+    expired: StoreError,
+) -> StoreError {
+    match guard.try_upgrade_for_clear() {
+        ProfileAutomationFenceUpgrade::Exclusive(clear) => match clear.clear() {
+            Ok(()) => expired,
+            Err(failure) => {
+                core.retain_fence_failure(profile_uid, failure);
+                StoreError::UnsafeStorage
+            }
+        },
+        ProfileAutomationFenceUpgrade::Busy(guard) => {
+            core.retain_busy_fence(profile_uid.clone(), guard);
+            core.latch_profile_cleanup(profile_uid);
+            StoreError::RecoveryRequired
+        }
+        ProfileAutomationFenceUpgrade::CleanupDeferred(failure) => {
+            core.retain_fence_failure(profile_uid, failure);
+            StoreError::UnsafeStorage
+        }
+    }
 }
 
 fn generation_i64(generation: ServiceClockGeneration) -> Result<i64, StoreError> {

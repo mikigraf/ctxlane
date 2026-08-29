@@ -106,7 +106,9 @@ impl ReadyStore {
         class: LaunchAbortClass,
         original: StoreError,
     ) -> StoreError {
-        match self.record_launch_abort(prepared, now, class) {
+        match super::super::request_deadline::compensate(|| {
+            self.record_launch_abort(prepared, now, class)
+        }) {
             Ok(()) => original,
             Err(_) => StoreError::RecoveryRequired,
         }
@@ -146,8 +148,9 @@ pub(super) fn map_process_error(error: FixedHarnessProcessError) -> StoreError {
         | FixedHarnessProcessError::StaleGeneration
         | FixedHarnessProcessError::PolicyMismatch
         | FixedHarnessProcessError::RequestBindingMismatch => StoreError::InvalidRequest,
-        FixedHarnessProcessError::SpawnUnavailable
-        | FixedHarnessProcessError::ObservationUnavailable => StoreError::InvalidTransition,
+        FixedHarnessProcessError::SpawnUnavailable => StoreError::SpawnUnavailable,
+        FixedHarnessProcessError::ObservationUnavailable => StoreError::ObservationUnavailable,
+        FixedHarnessProcessError::RequestDeadlineExceeded => StoreError::RequestDeadlineExceeded,
         FixedHarnessProcessError::TerminationUnavailable => StoreError::DatabaseUnavailable,
     }
 }
@@ -171,7 +174,11 @@ mod tests {
         );
         assert_eq!(
             map_process_error(FixedHarnessProcessError::ObservationUnavailable),
-            StoreError::InvalidTransition
+            StoreError::ObservationUnavailable
+        );
+        assert_eq!(
+            map_process_error(FixedHarnessProcessError::SpawnUnavailable),
+            StoreError::SpawnUnavailable
         );
         assert_eq!(
             map_process_error(FixedHarnessProcessError::TerminationUnavailable),

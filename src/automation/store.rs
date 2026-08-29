@@ -88,7 +88,16 @@ mod recovery_types;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod request_deadline;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use request_deadline::RequestDeadlineGuard;
+pub(crate) use request_deadline::{RequestDeadlineGuard, RequestDeadlineOutcome};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use request_deadline::{
+    check_external_effect as check_request_deadline_before_effect,
+    compensate as compensate_expired_request,
+};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use request_deadline::{
+    test_pause_before_process_spawn, test_pause_before_process_spawn_for,
+};
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod retained_history_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -190,6 +199,12 @@ pub(crate) enum StoreError {
     IntegrityCheckFailed,
     #[error("automation lease recovery is required before serving requests")]
     RecoveryRequired,
+    #[error("the absolute request deadline expired")]
+    RequestDeadlineExceeded,
+    #[error("the fixed harness process could not be spawned")]
+    SpawnUnavailable,
+    #[error("the fixed harness process could not be observed")]
+    ObservationUnavailable,
     #[error("the automation lease request is invalid")]
     InvalidRequest,
     #[error("the client request ID was already used for different authority")]
@@ -373,7 +388,10 @@ fn automation_error(
         | StoreError::IdentifierCollision
         | StoreError::IdempotencyConflict
         | StoreError::InvalidTransition
-        | StoreError::InvalidBootIdentity => AutomationErrorCode::InternalError,
+        | StoreError::InvalidBootIdentity
+        | StoreError::RequestDeadlineExceeded
+        | StoreError::SpawnUnavailable
+        | StoreError::ObservationUnavailable => AutomationErrorCode::InternalError,
     };
     let mut projected = AutomationError {
         schema: AutomationErrorSchema,
