@@ -569,14 +569,14 @@ pub(super) fn request_local(path: &Path, payload: &[u8]) -> Result<Vec<u8>, Serv
     // never correlate against an id the service would itself refuse.
     let expected_request_id = request_id_from_payload(payload)?;
     let expected_socket = crate::automation::mcp_stdio::snapshot_service_socket(path)
-        .map_err(|_| ServiceError::InvalidRequest)?;
+        .map_err(|()| ServiceError::InvalidRequest)?;
     let socket = crate::automation::local_transport::connect(
         path,
         crate::automation::local_transport::CLIENT_IO_TIMEOUT,
     )
-    .map_err(|_| ServiceError::CallerUnauthenticated)?;
+    .map_err(|()| ServiceError::CallerUnauthenticated)?;
     if crate::automation::mcp_stdio::snapshot_service_socket(path)
-        .map_err(|_| ServiceError::CallerUnauthenticated)?
+        .map_err(|()| ServiceError::CallerUnauthenticated)?
         != expected_socket
     {
         return Err(ServiceError::CallerUnauthenticated);
@@ -586,13 +586,13 @@ pub(super) fn request_local(path: &Path, payload: &[u8]) -> Result<Vec<u8>, Serv
         payload,
         crate::automation::local_transport::CLIENT_IO_TIMEOUT,
     )
-    .map_err(|_| ServiceError::CallerUnauthenticated)?;
+    .map_err(|()| ServiceError::CallerUnauthenticated)?;
     let response = crate::automation::local_transport::receive(
         &socket,
         crate::automation::mcp::MAX_RECORD_BYTES,
         crate::automation::local_transport::CLIENT_IO_TIMEOUT,
     )
-    .map_err(|_| ServiceError::StoreFailed)?;
+    .map_err(|()| ServiceError::StoreFailed)?;
     ensure_correlated_response(&expected_request_id, &response)?;
     Ok(response)
 }

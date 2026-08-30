@@ -56,7 +56,7 @@ pub(crate) fn run_mcp_stdio(explicit_root: Option<&Path>) -> Result<i32> {
             };
             let response = if let Some(request) = parsed_request {
                 request_service(&socket_path, &frame, &request.id)
-                    .unwrap_or_else(|_| crate::automation::mcp::handle_service_failure(&frame))
+                    .unwrap_or_else(|()| crate::automation::mcp::handle_service_failure(&frame))
             } else {
                 // Invalid input is answered locally; no socket is opened for it.
                 crate::automation::mcp::handle_one_record(&frame)

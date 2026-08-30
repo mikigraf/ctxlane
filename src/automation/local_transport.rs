@@ -29,7 +29,7 @@ fn wait(fd: &impl AsFd, events: rustix::event::PollFlags, deadline: Instant) -> 
                     return (Instant::now() < deadline).then_some(()).ok_or(());
                 }
             }
-            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::INTR) => {}
             Err(_) => return Err(()),
         }
     }
@@ -77,9 +77,8 @@ pub(crate) fn send(socket: &OwnedFd, payload: &[u8], timeout: Duration) -> Resul
             nix::sys::socket::MsgFlags::MSG_NOSIGNAL | nix::sys::socket::MsgFlags::MSG_DONTWAIT,
         ) {
             Ok(sent) if sent == payload.len() && Instant::now() < deadline => return Ok(()),
-            Ok(_) => return Err(()),
             Err(nix::errno::Errno::EAGAIN) => {}
-            Err(_) => return Err(()),
+            Ok(_) | Err(_) => return Err(()),
         }
     }
 }
@@ -102,9 +101,8 @@ pub(crate) fn receive(socket: &OwnedFd, maximum: usize, timeout: Duration) -> Re
                 response.truncate(received);
                 return Ok(response);
             }
-            Ok(_) => return Err(()),
             Err(nix::errno::Errno::EAGAIN) => {}
-            Err(_) => return Err(()),
+            Ok(_) | Err(_) => return Err(()),
         }
     }
 }

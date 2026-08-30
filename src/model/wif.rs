@@ -541,7 +541,11 @@ mod tests {
         assert!(config.validate(&id()).is_err());
         assert!(validate_wif_token_location(&id(), &config.identity_token_file).is_err());
 
-        config.identity_token_file = PathBuf::from("/run/ctxlane/../identity.jwt");
+        config.identity_token_file = if cfg!(windows) {
+            PathBuf::from(r"C:\ctxlane\..\identity.jwt")
+        } else {
+            PathBuf::from("/run/ctxlane/../identity.jwt")
+        };
         assert!(config.validate(&id()).is_err());
 
         let repository = tempfile::tempdir().unwrap_or_else(|error| panic!("tempdir: {error}"));
@@ -552,7 +556,7 @@ mod tests {
         assert!(config.validate(&id()).is_ok());
         assert!(config.validate_enrollment(&id()).is_err());
 
-        config.identity_token_file = PathBuf::from("/run/ctxlane/identity.jwt");
+        config.identity_token_file = absolute_test_token();
         assert!(config.validate_enrollment(&id()).is_ok());
     }
 }

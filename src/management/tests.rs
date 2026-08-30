@@ -116,6 +116,7 @@ fn automation_edit_replaces_policy_through_profile_lifecycle_locks() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn automation_edit_refuses_an_active_profile_fence() {
     let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
     let paths = AppPaths::for_root(temporary.path().join("ctxlane"));

@@ -657,6 +657,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::super::activation_lifecycle_tests::{begin, resolution};
     use super::super::process_journal_types::ExecutionRequestId;
+    #[cfg(target_os = "linux")]
+    use super::super::{AuthenticatedRequestControl, ReadyStore};
     use super::*;
     #[cfg(target_os = "linux")]
     use crate::automation::contracts::{ClientRequestId, LeaseReasonCode};

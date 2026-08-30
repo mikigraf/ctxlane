@@ -576,9 +576,8 @@ fn bounded_probe_pool() -> Result<&'static ProbePool, ReadinessRefusal> {
 #[cfg(target_os = "linux")]
 pub(crate) fn shutdown_bounded_probe_pool(timeout: Duration) -> bool {
     match BOUNDED_PROBE_POOL.get() {
-        None => true,
+        None | Some(Err(_)) => true,
         Some(Ok(pool)) => pool.shutdown(timeout) == ProbeShutdown::Complete,
-        Some(Err(_)) => true,
     }
 }
 

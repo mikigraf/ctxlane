@@ -206,6 +206,55 @@ fn explicit_automation_status_is_read_only_and_not_production_qualified() {
 }
 
 #[test]
+fn explicit_automation_doctor_reports_an_absent_store_on_every_platform() {
+    let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
+    let root = temporary.path().join("ctxlane");
+    run_ok(ctxlane(&root).arg("init"));
+    let database = root.join("state/automation/lease-store.sqlite3");
+    assert!(!database.exists());
+
+    let output = run_ok(ctxlane(&root).args(["automation", "doctor", "--json"]));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("automation doctor JSON: {error}"));
+    assert_eq!(report["production_qualified"], false);
+    assert_eq!(
+        report["service"]["platform_supported"],
+        cfg!(target_os = "linux")
+    );
+    assert_eq!(report["service"]["lease_store_present"], false);
+    assert_eq!(report["service"]["lease_count"], 0);
+    assert!(!database.exists());
+}
+
+#[test]
+fn explicit_automation_doctor_refuses_an_existing_invalid_or_unsupported_store_without_mutation() {
+    let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
+    let root = temporary.path().join("ctxlane");
+    run_ok(ctxlane(&root).arg("init"));
+    let database = install_invalid_store_sentinel(&root);
+
+    let output = ctxlane(&root)
+        .args(["automation", "doctor", "--json"])
+        .output()
+        .unwrap_or_else(|error| panic!("run automation doctor: {error}"));
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(STORE_SENTINEL_CANARY));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(STORE_SENTINEL_CANARY));
+    assert_eq!(
+        fs::read(&database).unwrap_or_else(|error| panic!("read store sentinel: {error}")),
+        STORE_SENTINEL
+    );
+    for suffix in [
+        "service.lock",
+        "lease-store.sqlite3-journal",
+        "lease-store.sqlite3-wal",
+        "lease-store.sqlite3-shm",
+    ] {
+        assert!(!database.with_file_name(suffix).exists());
+    }
+}
+
+#[test]
 fn profile_show_automation_renders_only_the_secret_free_policy_projection() {
     let temporary = TempDir::new().unwrap_or_else(|error| panic!("tempdir: {error}"));
     let root = temporary.path().join("ctxlane");

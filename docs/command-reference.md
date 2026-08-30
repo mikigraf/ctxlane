@@ -136,9 +136,10 @@ independent.
 
 `ctxlane automation doctor [--profile <provider:name>] [--json]` adds a bounded diagnostic
 projection of operator policy counts and the existing lease-store health. It validates the
-store read-only when one exists and reports provider identity, trusted-harness, credential-
-isolation, and execution readiness separately; this command never turns metadata into
-authority, starts a provider, or mutates a lease.
+store read-only when one exists on Linux or macOS and reports provider identity, trusted-harness,
+credential-isolation, and execution readiness separately. On unsupported platforms, an absent
+store reports zero leases; a present store path is refused without being opened. This command
+never turns metadata into authority, starts a provider, or mutates a lease.
 
 The operator may inspect the durable lease journal without opening the service authority:
 

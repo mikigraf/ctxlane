@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     io::Write,
     path::PathBuf,
     sync::{
@@ -10,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
+use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -791,6 +792,7 @@ fn codex_wif_adapter_revalidates_metadata_before_file_access() {
 }
 
 #[test]
+#[cfg(unix)]
 fn codex_wif_adapter_verifies_ed25519_issuer_and_audience() {
     let signing_key = SigningKey::from_bytes(&[7; 32]);
     let mut file = NamedTempFile::new().unwrap_or_else(|_| panic!("temp file"));
@@ -886,6 +888,7 @@ fn codex_wif_adapter_rejects_token_under_writable_parent() {
 }
 
 #[test]
+#[cfg(unix)]
 fn codex_wif_adapter_reports_signed_principal_mismatch_without_claiming_readiness() {
     let (_file, evidence) = probe_signed_claims(
         "service-account:other",
@@ -909,6 +912,7 @@ fn codex_wif_adapter_reports_signed_principal_mismatch_without_claiming_readines
 }
 
 #[test]
+#[cfg(unix)]
 fn codex_wif_adapter_reports_signed_workspace_mismatch_without_claiming_readiness() {
     let (_file, evidence) = probe_signed_claims(
         "service-account:factory",
@@ -932,6 +936,7 @@ fn codex_wif_adapter_reports_signed_workspace_mismatch_without_claiming_readines
 }
 
 #[test]
+#[cfg(unix)]
 fn codex_wif_adapter_reports_expired_signed_token_as_stale() {
     let (_file, evidence) = probe_signed_claims(
         "service-account:factory",
@@ -954,6 +959,53 @@ fn codex_wif_adapter_reports_expired_signed_token_as_stale() {
         evidence.provider_principal_verified.reason_code,
         Some(ReadinessReasonCode::PrincipalUnverified)
     );
+}
+
+#[test]
+#[cfg(not(unix))]
+fn codex_wif_adapter_never_promotes_claims_without_owner_and_acl_proof() {
+    let (_file, evidence) = probe_signed_claims(
+        "service-account:factory",
+        "chatgpt-workspace:factory",
+        2_000_000_000,
+        true,
+    );
+    assert_eq!(
+        evidence.credential_source_available,
+        ReadinessCheck {
+            status: ReadinessStatus::Fail,
+            reason_code: Some(ReadinessReasonCode::CredentialSourceUnavailable),
+        }
+    );
+    assert_eq!(
+        evidence.identity_token_current,
+        ReadinessCheck {
+            status: ReadinessStatus::Fail,
+            reason_code: Some(ReadinessReasonCode::IdentityTokenStale),
+        }
+    );
+    assert_eq!(
+        evidence.provider_principal_verified,
+        ReadinessCheck {
+            status: ReadinessStatus::Unknown,
+            reason_code: Some(ReadinessReasonCode::PrincipalUnverified),
+        }
+    );
+    assert_eq!(
+        evidence.expected_tenant_verified,
+        ReadinessCheck {
+            status: ReadinessStatus::Unknown,
+            reason_code: Some(ReadinessReasonCode::ExpectedTenantUnverified),
+        }
+    );
+    assert_eq!(
+        evidence.harness_trusted,
+        ReadinessCheck {
+            status: ReadinessStatus::Fail,
+            reason_code: Some(ReadinessReasonCode::UnsupportedPlatform),
+        }
+    );
+    assert_eq!(evidence.credential_expires_at, None);
 }
 
 #[test]

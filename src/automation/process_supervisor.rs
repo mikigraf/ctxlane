@@ -308,14 +308,11 @@ impl UnboundProcessPidfd {
         self,
         birth: ProcessBirthEvidence,
     ) -> Result<ProcessInspection, UnboundBindFailure> {
-        let cleanup_pidfd = match self.pidfd.try_clone() {
-            Ok(pidfd) => pidfd,
-            Err(_) => {
-                return Err(UnboundBindFailure {
-                    error: ProcessSupervisorError::ObservationUnavailable,
-                    custody: self,
-                });
-            }
+        let Ok(cleanup_pidfd) = self.pidfd.try_clone() else {
+            return Err(UnboundBindFailure {
+                error: ProcessSupervisorError::ObservationUnavailable,
+                custody: self,
+            });
         };
         match bind_pidfd(birth, self.pidfd) {
             Ok(inspection) => Ok(inspection),
@@ -619,7 +616,7 @@ fn verify_no_descendants(
             .join("children"),
     )
     .map_err(|_| ProcessSupervisorError::ObservationUnavailable)?;
-    for child in children.split_whitespace() {
+    if let Some(child) = children.split_whitespace().next() {
         let child_root = std::path::PathBuf::from("/proc").join(child);
         let child_cgroup = std::fs::read(child_root.join("cgroup"))
             .map_err(|_| ProcessSupervisorError::ObservationUnavailable)?;

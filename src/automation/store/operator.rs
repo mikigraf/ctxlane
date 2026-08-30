@@ -10,6 +10,9 @@ use crate::{config::AppPaths, model::InstallationUid};
 use super::{StoreError, lifecycle_types::LeaseInspection};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{fs, io::ErrorKind};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rusqlite::{Connection, MAIN_DB, OpenFlags, TransactionBehavior};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -36,8 +39,10 @@ impl OperatorLeaseDiagnostics {
         installation_uid: &InstallationUid,
     ) -> Result<Option<Self>, StoreError> {
         let database_path = paths.automation_lease_store();
-        if !database_path.exists() {
-            return Ok(None);
+        match fs::symlink_metadata(&database_path) {
+            Ok(_) => {}
+            Err(source) if source.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(StoreError::UnsafeStorage),
         }
         validate_existing_sidecars(&database_path)?;
         validate_store_file(&database_path)?;
@@ -142,6 +147,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn absent_store_is_an_empty_read_only_diagnostic() {
         let temporary =
             tempfile::TempDir::new().unwrap_or_else(|error| panic!("temporary directory: {error}"));
@@ -152,6 +158,45 @@ mod tests {
             .unwrap_or_else(|error| panic!("open diagnostics: {error:?}"));
         assert!(diagnostics.is_none());
         assert!(!paths.automation_state_dir().exists());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn dangling_store_link_is_rejected_instead_of_treated_as_absent() {
+        let temporary =
+            tempfile::TempDir::new().unwrap_or_else(|error| panic!("temporary directory: {error}"));
+        let paths = AppPaths::for_root(temporary.path().join("ctxlane"));
+        fs::create_dir_all(paths.automation_state_dir())
+            .unwrap_or_else(|error| panic!("automation directory: {error}"));
+        std::os::unix::fs::symlink(
+            paths.automation_state_dir().join("missing-target"),
+            paths.automation_lease_store(),
+        )
+        .unwrap_or_else(|error| panic!("dangling store link: {error}"));
+        let installation_uid =
+            InstallationUid::generate().unwrap_or_else(|error| panic!("installation UID: {error}"));
+
+        assert!(matches!(
+            OperatorLeaseDiagnostics::open(&paths, &installation_uid),
+            Err(StoreError::UnsafeStorage)
+        ));
+        assert!(fs::symlink_metadata(paths.automation_lease_store()).is_ok());
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn unsupported_diagnostics_refuse_without_touching_the_filesystem() {
+        let temporary =
+            tempfile::TempDir::new().unwrap_or_else(|error| panic!("temporary directory: {error}"));
+        let root = temporary.path().join("ctxlane");
+        let paths = AppPaths::for_root(root.clone());
+        let installation_uid =
+            InstallationUid::generate().unwrap_or_else(|error| panic!("installation UID: {error}"));
+        assert!(matches!(
+            OperatorLeaseDiagnostics::open(&paths, &installation_uid),
+            Err(StoreError::UnsupportedPlatform)
+        ));
+        assert!(!root.exists());
     }
 }
 

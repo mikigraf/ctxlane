@@ -32,9 +32,9 @@ use crate::automation::{
 
 #[cfg(target_os = "linux")]
 pub(crate) struct LinuxServiceListener {
-    pub(crate) socket_fd: OwnedFd,
-    socket_path: PathBuf,
-    socket_identity: (u64, u64),
+    pub(crate) fd: OwnedFd,
+    path: PathBuf,
+    identity: (u64, u64),
 }
 
 #[cfg(target_os = "linux")]
@@ -75,15 +75,15 @@ impl LinuxServiceListener {
             return Err(ServiceError::InvalidRequest);
         }
         Ok(Self {
-            socket_fd,
-            socket_path: path.to_path_buf(),
-            socket_identity: (socket_metadata.dev(), socket_metadata.ino()),
+            fd: socket_fd,
+            path: path.to_path_buf(),
+            identity: (socket_metadata.dev(), socket_metadata.ino()),
         })
     }
 
     pub(crate) fn try_accept(&self) -> Result<Option<OwnedFd>, ServiceError> {
         match rustix::net::accept_with(
-            &self.socket_fd,
+            &self.fd,
             rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
         ) {
             Ok(accepted_fd) => Ok(Some(accepted_fd)),
@@ -96,14 +96,11 @@ impl LinuxServiceListener {
 #[cfg(target_os = "linux")]
 impl Drop for LinuxServiceListener {
     fn drop(&mut self) {
-        let is_our_socket = fs::symlink_metadata(&self.socket_path)
-            .map(|metadata| {
-                metadata.file_type().is_socket()
-                    && (metadata.dev(), metadata.ino()) == self.socket_identity
-            })
-            .unwrap_or(false);
+        let is_our_socket = fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+            metadata.file_type().is_socket() && (metadata.dev(), metadata.ino()) == self.identity
+        });
         if is_our_socket {
-            let _ = fs::remove_file(&self.socket_path);
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -197,8 +194,8 @@ impl LinuxServiceRuntime {
             std::process::id(),
             process_start,
             boot_id,
-            listener.socket_identity.0,
-            listener.socket_identity.1,
+            listener.identity.0,
+            listener.identity.1,
         );
         service.publish_service_lock_record(record.as_bytes())?;
 
@@ -242,17 +239,14 @@ impl LinuxServiceRuntime {
                 self.loop_budget.record_terminal();
                 continue;
             };
-            let channel = match crate::automation::attestation::LinuxAuthenticatedChannel::new(
+            let Ok(channel) = crate::automation::attestation::LinuxAuthenticatedChannel::new(
                 socket,
                 &self.service.authority,
-            ) {
-                Ok(channel) => channel,
-                Err(_) => {
-                    self.service.record_authentication_failure(now);
-                    completed += 1;
-                    self.loop_budget.record_terminal();
-                    continue;
-                }
+            ) else {
+                self.service.record_authentication_failure(now);
+                completed += 1;
+                self.loop_budget.record_terminal();
+                continue;
             };
             if permit.authenticate(channel.subject().clone()).is_err() {
                 completed += 1;
@@ -299,7 +293,7 @@ impl LinuxServiceRuntime {
             tv_nsec: i64::from(wait.subsec_nanos()),
         };
         let mut polls = Vec::with_capacity(self.pending.len() + 1);
-        polls.push(PollFd::new(&self.listener.socket_fd, PollFlags::IN));
+        polls.push(PollFd::new(&self.listener.fd, PollFlags::IN));
         for pending in &self.pending {
             let interest = if pending.response.is_some() {
                 PollFlags::OUT
@@ -337,11 +331,8 @@ impl LinuxServiceRuntime {
                         Ok(message) => {
                             let after_receive = Instant::now();
                             if pending.state.on_read(after_receive, ReadOutcome::Record)
-                                != ConnectionAction::Dispatch
+                                == ConnectionAction::Dispatch
                             {
-                                drop(message);
-                                ReadOutcome::Malformed
-                            } else {
                                 let request_deadline =
                                     RequestDeadline::at(pending.state.deadline());
                                 let deadline_guard = self
@@ -414,6 +405,9 @@ impl LinuxServiceRuntime {
                                         }
                                     }
                                 }
+                            } else {
+                                drop(message);
+                                ReadOutcome::Malformed
                             }
                         }
                         Err(crate::automation::attestation::ChannelIoError::WouldBlock) => {
@@ -429,9 +423,10 @@ impl LinuxServiceRuntime {
                     match outcome {
                         ReadOutcome::Record => false,
                         _ => match pending.state.on_read(Instant::now(), outcome) {
-                            ConnectionAction::Close => true,
                             ConnectionAction::WaitReadable => false,
-                            ConnectionAction::Dispatch | ConnectionAction::WaitWritable => true,
+                            ConnectionAction::Close
+                            | ConnectionAction::Dispatch
+                            | ConnectionAction::WaitWritable => true,
                         },
                     }
                 } else {
@@ -538,12 +533,11 @@ fn sample_wall() -> Result<UtcTimestamp, ServiceError> {
 
 #[cfg(target_os = "linux")]
 fn make_nonblocking(listener: &LinuxServiceListener) -> Result<(), ServiceError> {
-    let flags =
-        rustix::fs::fcntl_getfl(&listener.socket_fd).map_err(|_| ServiceError::InvalidRequest)?;
-    rustix::fs::fcntl_setfl(&listener.socket_fd, flags | rustix::fs::OFlags::NONBLOCK)
+    let flags = rustix::fs::fcntl_getfl(&listener.fd).map_err(|_| ServiceError::InvalidRequest)?;
+    rustix::fs::fcntl_setfl(&listener.fd, flags | rustix::fs::OFlags::NONBLOCK)
         .map_err(|_| ServiceError::InvalidRequest)?;
     let readback =
-        rustix::fs::fcntl_getfl(&listener.socket_fd).map_err(|_| ServiceError::InvalidRequest)?;
+        rustix::fs::fcntl_getfl(&listener.fd).map_err(|_| ServiceError::InvalidRequest)?;
     if readback.contains(rustix::fs::OFlags::NONBLOCK) {
         Ok(())
     } else {
@@ -947,21 +941,19 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
         {
             return Ok(ServiceLifecycleStatus::Unsafe);
         }
-        let fd = match rustix::fs::open(
+        let Ok(fd) = rustix::fs::open(
             &lock_path,
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::CLOEXEC
                 | rustix::fs::OFlags::NOFOLLOW
                 | rustix::fs::OFlags::NONBLOCK,
             rustix::fs::Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(_) => return Ok(ServiceLifecycleStatus::Unsafe),
+        ) else {
+            return Ok(ServiceLifecycleStatus::Unsafe);
         };
         let mut file = fs::File::from(fd);
-        let opened = match file.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => return Ok(ServiceLifecycleStatus::Unsafe),
+        let Ok(opened) = file.metadata() else {
+            return Ok(ServiceLifecycleStatus::Unsafe);
         };
         if (opened.dev(), opened.ino()) != (lock_metadata.dev(), lock_metadata.ino()) {
             return Ok(ServiceLifecycleStatus::Unsafe);
@@ -1224,18 +1216,16 @@ fn parse_service_lock_record(record: &str) -> Option<ServiceLockOwner> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn service_socket_accepting(path: &Path) -> bool {
-    let socket = match rustix::net::socket_with(
+    let Ok(socket) = rustix::net::socket_with(
         rustix::net::AddressFamily::UNIX,
         rustix::net::SocketType::SEQPACKET,
         rustix::net::SocketFlags::CLOEXEC,
         None,
-    ) {
-        Ok(socket) => socket,
-        Err(_) => return false,
+    ) else {
+        return false;
     };
-    let address = match rustix::net::SocketAddrUnix::new(path) {
-        Ok(address) => address,
-        Err(_) => return false,
+    let Ok(address) = rustix::net::SocketAddrUnix::new(path) else {
+        return false;
     };
     rustix::net::connect(&socket, &address).is_ok()
 }
@@ -1278,9 +1268,8 @@ pub(crate) fn request_service_stop(
         ) {
             Ok(fd) => {
                 let mut file = fs::File::from(fd);
-                let metadata = match file.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(_) => return Err(ServiceError::InvalidRequest),
+                let Ok(metadata) = file.metadata() else {
+                    return Err(ServiceError::InvalidRequest);
                 };
                 let dev = metadata.dev();
                 let ino = metadata.ino();
@@ -1290,9 +1279,8 @@ pub(crate) fn request_service_stop(
                         return Err(ServiceError::InvalidRequest);
                     }
 
-                    let metadata = match file.metadata() {
-                        Ok(metadata) => metadata,
-                        Err(_) => return Err(ServiceError::InvalidRequest),
+                    let Ok(metadata) = file.metadata() else {
+                        return Err(ServiceError::InvalidRequest);
                     };
                     if !metadata.is_file()
                         || metadata.uid() != effective_uid
@@ -1313,15 +1301,13 @@ pub(crate) fn request_service_stop(
                     }
                 })();
 
-                if result.is_err() {
-                    if let Ok(cleanup_metadata) = fs::symlink_metadata(&stop_marker) {
-                        if cleanup_metadata.is_file()
-                            && cleanup_metadata.dev() == dev
-                            && cleanup_metadata.ino() == ino
-                        {
-                            let _ = fs::remove_file(&stop_marker);
-                        }
-                    }
+                if result.is_err()
+                    && let Ok(cleanup_metadata) = fs::symlink_metadata(&stop_marker)
+                    && cleanup_metadata.is_file()
+                    && cleanup_metadata.dev() == dev
+                    && cleanup_metadata.ino() == ino
+                {
+                    let _ = fs::remove_file(&stop_marker);
                 }
                 result
             }

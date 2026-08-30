@@ -468,25 +468,34 @@ fn execute_automation_doctor(
         .iter()
         .filter(|(_, policy)| policy.eligible)
         .count();
-    let lease_store =
+    let lease_store_present = path_entry_exists(&paths.automation_lease_store())?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let lease_count =
         crate::automation::store::OperatorLeaseDiagnostics::open(paths, &config.installation_uid)
-            .map_err(lease_diagnostic_error)?;
-    let lease_count = lease_store
-        .map(|mut diagnostics| {
-            diagnostics
-                .list(false)
-                .map(|leases| leases.len())
-                .map_err(lease_diagnostic_error)
-        })
-        .transpose()?
-        .unwrap_or(0);
+            .map_err(lease_diagnostic_error)?
+            .map(|mut diagnostics| {
+                diagnostics
+                    .list(false)
+                    .map(|leases| leases.len())
+                    .map_err(lease_diagnostic_error)
+            })
+            .transpose()?
+            .unwrap_or(0);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let lease_count = if lease_store_present {
+        return Err(lease_diagnostic_error(
+            crate::automation::store::StoreError::UnsupportedPlatform,
+        ));
+    } else {
+        0
+    };
     let report = serde_json::json!({
         "schema": "ctxlane.automation-doctor/v1",
         "production_qualified": false,
         "service": {
             "platform_supported": cfg!(target_os = "linux"),
             "authority_config_present": paths.config_dir.join("automation-authority.toml").exists(),
-            "lease_store_present": paths.automation_lease_store().exists(),
+            "lease_store_present": lease_store_present,
             "lease_count": lease_count,
         },
         "profiles": {
@@ -756,13 +765,13 @@ fn execute_service(paths: &AppPaths, args: &ServiceArgs) -> Result<i32> {
             ServiceCommand::Status(status_args) => {
                 let status = service_status(paths)
                     .map_err(|_| Error::PolicyRefused("service status unavailable".to_owned()))?;
-                render_service_status(&status, status_args.json)?;
+                render_service_status(status, status_args.json)?;
                 Ok(0)
             }
             ServiceCommand::Stop => {
                 let status = request_service_stop(paths)
                     .map_err(|_| Error::PolicyRefused("service stop request failed".to_owned()))?;
-                render_service_stop_response(&status)?;
+                render_service_stop_response(status);
                 Ok(0)
             }
         }
@@ -770,7 +779,7 @@ fn execute_service(paths: &AppPaths, args: &ServiceArgs) -> Result<i32> {
 }
 
 #[cfg(all(feature = "unqualified-automation", target_os = "linux"))]
-fn render_service_status(status: &ServiceLifecycleStatus, json: bool) -> Result<()> {
+fn render_service_status(status: ServiceLifecycleStatus, json: bool) -> Result<()> {
     if json {
         let state_str = match status {
             ServiceLifecycleStatus::Stopped => "stopped",
@@ -818,18 +827,17 @@ fn render_service_status(status: &ServiceLifecycleStatus, json: bool) -> Result<
 }
 
 #[cfg(all(feature = "unqualified-automation", target_os = "linux"))]
-fn render_service_stop_response(status: &ServiceLifecycleStatus) -> Result<()> {
+fn render_service_stop_response(status: ServiceLifecycleStatus) {
     match status {
         ServiceLifecycleStatus::Stopped => println!("Service is stopped."),
         ServiceLifecycleStatus::Running => println!("Service stop request acknowledged."),
         ServiceLifecycleStatus::Unsupported => {
-            println!("Service does not support this operation.")
+            println!("Service does not support this operation.");
         }
         ServiceLifecycleStatus::Unsafe => {
-            println!("Service state is unsafe.")
+            println!("Service state is unsafe.");
         }
     }
-    Ok(())
 }
 
 fn contextualize_run_credential_error(

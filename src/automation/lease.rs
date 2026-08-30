@@ -17,6 +17,7 @@ use super::{
 mod activation;
 mod clock;
 mod error;
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod process_stop;
 mod replay;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]

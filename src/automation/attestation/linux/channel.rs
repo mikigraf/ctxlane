@@ -79,7 +79,7 @@ impl<Fd: AsFd> LinuxAuthenticatedChannel<Fd> {
 
     /// Send one bounded response record on the already-authenticated channel.
     ///
-    /// SOCK_SEQPACKET preserves the response boundary; a partial send or an
+    /// `SOCK_SEQPACKET` preserves the response boundary; a partial send or an
     /// oversized/empty record is refused rather than silently reframed.
     pub(crate) fn send_message(
         &self,

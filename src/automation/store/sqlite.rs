@@ -248,7 +248,7 @@ impl RecoveringStore {
 
     /// Complete the startup process-reconciliation boundary with a trusted
     /// service clock.  Prior-generation process rows are first moved into the
-    /// durable quarantine state, then inspected/terminated outside SQLite by
+    /// durable quarantine state, then inspected/terminated outside `SQLite` by
     /// the sealed pidfd supervisor.  Readiness is evaluated only after every
     /// exact-CAS proof has committed.
     #[cfg(target_os = "linux")]

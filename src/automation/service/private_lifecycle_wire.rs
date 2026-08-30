@@ -67,7 +67,7 @@ impl AutomationService {
         ) {
             Ok(Some(receipt)) => {
                 self.finish_terminal_harness_if_present(&request, &receipt, now)?;
-                return private_lifecycle_receipt(&request, receipt);
+                return private_lifecycle_receipt(&request, &receipt);
             }
             Ok(None) => {}
             Err(error) => return private_lifecycle_error(&request, error),
@@ -146,13 +146,11 @@ impl AutomationService {
                         ServiceError::LifecycleMutationUnavailable,
                     );
                 };
-                let activation =
-                    match resolver.resolve(&stored_request, &verified, now, request_deadline) {
-                        Ok(activation) => activation,
-                        Err(_) => {
-                            return private_service_error(&request, ServiceError::InvalidRequest);
-                        }
-                    };
+                let Ok(activation) =
+                    resolver.resolve(&stored_request, &verified, now, request_deadline)
+                else {
+                    return private_service_error(&request, ServiceError::InvalidRequest);
+                };
                 if !activation.policy.matches_request_binding(
                     &stored_request,
                     message.subject(),
@@ -163,9 +161,8 @@ impl AutomationService {
                 let Some(requested_ttl) = request.requested_ttl_seconds else {
                     return private_lifecycle_error(&request, StoreError::InvalidRequest);
                 };
-                let policy = match activation.policy.for_renewal_ttl(requested_ttl) {
-                    Ok(policy) => policy,
-                    Err(_) => return private_service_error(&request, ServiceError::InvalidRequest),
+                let Ok(policy) = activation.policy.for_renewal_ttl(requested_ttl) else {
+                    return private_service_error(&request, ServiceError::InvalidRequest);
                 };
                 match self.store.renew_authenticated_lifecycle_bound(
                     &request.client_request_id,
@@ -182,7 +179,7 @@ impl AutomationService {
             }
         };
         self.finish_terminal_harness_if_present(&request, &receipt, now)?;
-        private_lifecycle_receipt(&request, receipt)
+        private_lifecycle_receipt(&request, &receipt)
     }
 
     fn finish_terminal_harness_if_present(
@@ -255,7 +252,7 @@ fn private_service_error(
 
 fn private_lifecycle_receipt(
     request: &PrivateLifecycleRequest,
-    receipt: LifecycleOperationReceipt,
+    receipt: &LifecycleOperationReceipt,
 ) -> Result<Vec<u8>, ServiceError> {
     let operation = automation_operation(request.operation);
     let result = match receipt.error().cloned() {

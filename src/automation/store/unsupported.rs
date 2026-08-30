@@ -142,9 +142,9 @@ impl ReadyStore {
 
     pub(crate) fn replay_acquire_before_authorization(
         &mut self,
-        _request: &crate::automation::contracts::IdentityLeaseRequest,
-        _caller: &crate::automation::contracts::CallerSubject,
-        _host: &crate::automation::contracts::HostIdentity,
+        _request: &IdentityLeaseRequest,
+        _caller: &CallerSubject,
+        _host: &HostIdentity,
     ) -> Result<Option<crate::automation::contracts::IdentityLeaseResponse>, StoreError> {
         Err(StoreError::UnsupportedPlatform)
     }

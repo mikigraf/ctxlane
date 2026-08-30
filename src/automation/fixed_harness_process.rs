@@ -230,12 +230,17 @@ impl UnresolvedFixedHarnessSpawn {
 
 impl fmt::Debug for UnresolvedFixedHarnessSpawn {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("UnresolvedFixedHarnessSpawn")
+        let mut debug = formatter.debug_struct("UnresolvedFixedHarnessSpawn");
+        debug
             .field("child", &"<redacted>")
             .field("config", &self.config)
-            .field("evidence", &self.evidence.map(|_| "<redacted>"))
-            .finish()
+            .field("evidence", &self.evidence.map(|_| "<redacted>"));
+        #[cfg(target_os = "linux")]
+        debug.field(
+            "unbound_pidfd",
+            &self.unbound_pidfd.as_ref().map(|_| "<redacted>"),
+        );
+        debug.finish()
     }
 }
 
@@ -252,14 +257,19 @@ pub(crate) struct FixedHarnessProcess {
 
 impl fmt::Debug for FixedHarnessProcess {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("FixedHarnessProcess")
+        let mut debug = formatter.debug_struct("FixedHarnessProcess");
+        debug
             .field("child", &"<redacted>")
             .field("config", &self.config)
             .field("evidence", &"<redacted>")
             .field("status", &self.status)
-            .field("exit", &self.exit.map(|_| "<redacted>"))
-            .finish()
+            .field("exit", &self.exit.map(|_| "<redacted>"));
+        #[cfg(target_os = "linux")]
+        debug.field(
+            "terminator",
+            &self.terminator.as_ref().map(|_| "<redacted>"),
+        );
+        debug.finish()
     }
 }
 
@@ -372,10 +382,10 @@ impl Drop for FixedHarnessProcess {
     fn drop(&mut self) {
         if self.exit.is_none() {
             #[cfg(target_os = "linux")]
-            if let Some(terminator) = self.terminator.as_mut() {
-                if terminator.terminate().is_ok() {
-                    let _ = self.child.wait();
-                }
+            if let Some(terminator) = self.terminator.as_mut()
+                && terminator.terminate().is_ok()
+            {
+                let _ = self.child.wait();
             }
         }
     }
@@ -492,19 +502,16 @@ pub(crate) fn launch<T: AdmissionToken>(
             }
         };
 
-        let boot_identity = match fs::read_to_string("/proc/sys/kernel/random/boot_id") {
-            Ok(boot_identity) => boot_identity,
-            Err(_) => {
-                return Err(resolve_spawn_failure(
-                    UnresolvedFixedHarnessSpawn {
-                        child,
-                        config,
-                        evidence: Some(evidence),
-                        unbound_pidfd: Some(child_pidfd),
-                    },
-                    FixedHarnessProcessError::ObservationUnavailable,
-                ));
-            }
+        let Ok(boot_identity) = fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+            return Err(resolve_spawn_failure(
+                UnresolvedFixedHarnessSpawn {
+                    child,
+                    config,
+                    evidence: Some(evidence),
+                    unbound_pidfd: Some(child_pidfd),
+                },
+                FixedHarnessProcessError::ObservationUnavailable,
+            ));
         };
         let birth = match process_supervisor::ProcessBirthEvidence::new(
             evidence.pid,

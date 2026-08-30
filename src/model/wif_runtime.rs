@@ -488,14 +488,14 @@ fn validate_metadata(metadata: &fs::Metadata) -> Result<(), WifRuntimeError> {
         {
             return Err(WifRuntimeError::UnsafeFile);
         }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
         // This boundary has no portable owner/ACL proof.  Unsupported
         // platforms must not turn a readable token into readiness evidence.
-        return Err(WifRuntimeError::UnsafeFile);
+        Err(WifRuntimeError::UnsafeFile)
     }
-    Ok(())
 }
 
 fn parse_token_file(
@@ -679,10 +679,12 @@ pub(crate) fn encode_base64url(value: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, io::Write};
+    use std::io::Write;
 
     use ed25519_dalek::{Signer, SigningKey};
 
+    #[cfg(unix)]
+    use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -762,6 +764,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn valid_token_returns_only_nonsecret_evidence() {
         let mut file = NamedTempFile::new().unwrap_or_else(|_| panic!("temp file"));
         file.as_file_mut()
@@ -793,6 +796,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn expiry_and_binding_fail_closed() {
         let mut file = NamedTempFile::new().unwrap_or_else(|_| panic!("temp file"));
         file.as_file_mut()
@@ -813,6 +817,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn unsigned_jwt_and_duplicate_claims_are_rejected() {
         let mut file = NamedTempFile::new().unwrap_or_else(|_| panic!("temp file"));
         let unsigned_header = encode(br#"{"alg":"none"}"#);
@@ -857,6 +862,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn sealed_verifier_refuses_structurally_valid_token() {
         let mut file = NamedTempFile::new().unwrap_or_else(|_| panic!("temp file"));
         file.as_file_mut()
@@ -886,6 +892,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn configured_ed25519_verifier_accepts_bound_token() {
         let signing_key = SigningKey::from_bytes(&[7; 32]);
         let token = signed_token(
@@ -911,6 +918,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn configured_ed25519_verifier_rejects_wrong_signature_binding_and_algorithm() {
         let signing_key = SigningKey::from_bytes(&[7; 32]);
         let other_key = SigningKey::from_bytes(&[8; 32]);
@@ -975,6 +983,31 @@ mod tests {
                 None,
             ),
             Err(WifRuntimeError::VerificationUnavailable)
+        );
+    }
+
+    #[test]
+    #[cfg(not(unix))]
+    fn token_inspection_refuses_without_portable_owner_and_acl_proof() {
+        let signing_key = SigningKey::from_bytes(&[7; 32]);
+        let (_file, path) = write_token(&signed_token(
+            &signing_key,
+            2_000_000_000,
+            "service-account:factory",
+            "chatgpt-workspace:factory",
+            "https://issuer.example",
+            "ctxlane",
+        ));
+        let trust = trust_config(&signing_key, "https://issuer.example", "ctxlane");
+        assert_eq!(
+            inspect_token_file_with_trust(
+                &path,
+                "service-account:factory",
+                Some("chatgpt-workspace:factory"),
+                1_900_000_000,
+                Some(&trust),
+            ),
+            Err(WifRuntimeError::UnsafeFile)
         );
     }
 
