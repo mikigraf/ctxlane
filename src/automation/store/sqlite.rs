@@ -300,7 +300,7 @@ impl RecoveringStore {
                     self.abort_prior_launch(&process_id, clock.wall())?;
                     continue;
                 }
-                Some("QUARANTINED") | Some("RECOVERY_REQUIRED") => {}
+                Some("QUARANTINED" | "RECOVERY_REQUIRED") => {}
                 Some("STOPPING") => {
                     // A normal stop can leave STOPPING/NONE behind a crash;
                     // move it through the same quarantine gate as any other
@@ -499,7 +499,7 @@ impl ReadyStore {
             }
             if cleanup_deferred {
                 first
-                    .commit()
+                    .rollback()
                     .map_err(|_| StoreError::DatabaseUnavailable)?;
                 return Err(StoreError::RecoveryRequired);
             }
@@ -508,7 +508,7 @@ impl ReadyStore {
             let snapshot = replay.loaded.snapshot.clone();
             let outcome = outcome_from_loaded(replay.loaded)?;
             first
-                .commit()
+                .rollback()
                 .map_err(|_| StoreError::DatabaseUnavailable)?;
             match status {
                 LeaseStatus::Requested => self.core.validate_lease_fence(&snapshot)?,
@@ -525,7 +525,7 @@ impl ReadyStore {
             return Ok(BeginAcquireResult::new(outcome, true, row_version));
         }
         first
-            .commit()
+            .rollback()
             .map_err(|_| StoreError::DatabaseUnavailable)?;
 
         if self.core.has_cleanup_deferred() {
@@ -685,7 +685,7 @@ impl ReadyStore {
         )?
         else {
             transaction
-                .commit()
+                .rollback()
                 .map_err(|_| StoreError::DatabaseUnavailable)?;
             return Ok(None);
         };
@@ -700,7 +700,7 @@ impl ReadyStore {
         }
         if cleanup_deferred {
             transaction
-                .commit()
+                .rollback()
                 .map_err(|_| StoreError::DatabaseUnavailable)?;
             return Err(StoreError::RecoveryRequired);
         }
@@ -711,8 +711,8 @@ impl ReadyStore {
         let snapshot = replay.loaded.snapshot.clone();
         let outcome = outcome_from_loaded(replay.loaded)?;
         transaction
-            .commit()
-            .map_err(super::request_deadline::map_commit_error)?;
+            .rollback()
+            .map_err(|_| StoreError::DatabaseUnavailable)?;
         match status {
             LeaseStatus::Requested => self.core.validate_lease_fence(&snapshot)?,
             LeaseStatus::Active | LeaseStatus::Renewing | LeaseStatus::Error => {

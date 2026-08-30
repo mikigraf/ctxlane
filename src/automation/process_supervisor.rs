@@ -30,7 +30,7 @@ pub(crate) enum ProcessSupervisorError {
 /// The fields are deliberately private.  A caller can only obtain an
 /// inspector by presenting this complete bundle; a process ID by itself is
 /// never accepted as a supervision or signalling authority.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct ProcessBirthEvidence {
     pid: NonZeroU64,
     boot_identity: String,
@@ -245,8 +245,6 @@ pub(crate) fn inspect(
 
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsRawFd;
-
         use rustix::{
             io::Errno,
             process::{Pid, PidfdFlags, pidfd_open},
@@ -434,7 +432,7 @@ impl ProcessInspector {
             verify_birth(&self.birth, self.pidfd.as_raw_fd())?;
             if !pidfd_is_live(&self.pidfd)? {
                 return Ok(TrustedProcessObservation {
-                    birth: self.birth,
+                    birth: self.birth.clone(),
                     outcome: ProcessObservationKind::Absent,
                 });
             }
@@ -474,7 +472,7 @@ impl ProcessTerminator {
             verify_birth(&self.birth, self.pidfd.as_raw_fd())?;
             if !pidfd_is_live(&self.pidfd)? {
                 return Ok(TrustedProcessObservation {
-                    birth: self.birth,
+                    birth: self.birth.clone(),
                     outcome: ProcessObservationKind::Absent,
                 });
             }
@@ -482,7 +480,7 @@ impl ProcessTerminator {
                 Ok(()) => {}
                 Err(error) if error == Errno::SRCH => {
                     return Ok(TrustedProcessObservation {
-                        birth: self.birth,
+                        birth: self.birth.clone(),
                         outcome: ProcessObservationKind::Absent,
                     });
                 }
@@ -495,7 +493,7 @@ impl ProcessTerminator {
                 return Err(ProcessSupervisorError::TerminationUnavailable);
             }
             Ok(TrustedProcessObservation {
-                birth: self.birth,
+                birth: self.birth.clone(),
                 outcome: ProcessObservationKind::Terminated,
             })
         }
@@ -571,6 +569,9 @@ fn verify_birth(birth: &ProcessBirthEvidence, pidfd: i32) -> Result<(), ProcessS
     let pid = birth.pid.get().to_string();
     let proc_root = PathBuf::from("/proc").join(pid);
     let start_ticks = read_start_ticks(&proc_root)?;
+    if start_ticks != birth.start_ticks.get() {
+        return Err(ProcessSupervisorError::BirthEvidenceMismatch);
+    }
     let executable = proc_root.join("exe");
     let metadata =
         fs::metadata(&executable).map_err(|_| ProcessSupervisorError::ObservationUnavailable)?;
@@ -707,8 +708,8 @@ mod tests {
         let evidence = ProcessBirthEvidence::fixture_for_pid(u64::MAX);
         assert!(matches!(
             inspect(evidence),
-            Err(ProcessSupervisorError::InvalidBirthEvidence)
-                | Err(ProcessSupervisorError::ObservationUnavailable)
+            Err(ProcessSupervisorError::InvalidBirthEvidence
+                | ProcessSupervisorError::ObservationUnavailable)
                 | Ok(ProcessInspection::Absent(_))
         ));
     }

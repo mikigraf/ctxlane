@@ -15,6 +15,9 @@ use crate::{
     model::{ProfileId, ProfileUid},
 };
 
+#[cfg(target_os = "linux")]
+use crate::automation::lease::PersistedLeaseState;
+
 use super::{
     RecoveringStore, RecoveryMutationResult, StoreError, capacity,
     fence::fence_store_error,
@@ -366,7 +369,7 @@ impl RecoveringStore {
         {
             return Err(StoreError::ConcurrentMutation);
         }
-        if loaded.lease.status() != crate::automation::contracts::LeaseStatus::Active {
+        if loaded.lease.status() != LeaseStatus::Active {
             return Err(StoreError::InvalidTransition);
         }
 
@@ -395,6 +398,10 @@ impl RecoveringStore {
         let session_next = session_row_version
             .checked_add(1)
             .ok_or(StoreError::ConcurrentMutation)?;
+        let process_next_i64 =
+            i64::try_from(process_next).map_err(|_| StoreError::IntegrityCheckFailed)?;
+        let session_next_i64 =
+            i64::try_from(session_next).map_err(|_| StoreError::IntegrityCheckFailed)?;
         let process_changed = transaction
             .execute(
                 "UPDATE lease_processes SET state = 'EXITED',
@@ -408,7 +415,7 @@ impl RecoveringStore {
                     observed.wire,
                     observed.seconds,
                     observed.nanos,
-                    i64::try_from(process_next).map_err(|_| StoreError::IntegrityCheckFailed)?,
+                    process_next_i64,
                     process_id,
                     lease_id.as_str(),
                     session_id,
@@ -434,7 +441,7 @@ impl RecoveringStore {
                     observed.wire,
                     observed.seconds,
                     observed.nanos,
-                    i64::try_from(session_next).map_err(|_| StoreError::IntegrityCheckFailed)?,
+                    session_next_i64,
                     session_id,
                     lease_id.as_str(),
                     i64::try_from(session_row_version)
@@ -445,8 +452,13 @@ impl RecoveringStore {
         if session_changed != 1 {
             return Err(StoreError::ConcurrentMutation);
         }
-        insert_prior_launch_session_revision(&transaction, &session_id, session_next)?;
-        insert_prior_launch_process_revision(&transaction, process_id, process_next, session_next)?;
+        insert_prior_launch_session_revision(&transaction, &session_id, session_next_i64)?;
+        insert_prior_launch_process_revision(
+            &transaction,
+            process_id,
+            process_next_i64,
+            session_next_i64,
+        )?;
 
         let process_audit_id = allocate_id(
             &transaction,
@@ -466,8 +478,8 @@ impl RecoveringStore {
                     process_id,
                     session_id,
                     request_id,
-                    i64::try_from(process_next).map_err(|_| StoreError::IntegrityCheckFailed)?,
-                    i64::try_from(session_next).map_err(|_| StoreError::IntegrityCheckFailed)?,
+                    process_next_i64,
+                    session_next_i64,
                 ],
             )
             .map_err(|_| StoreError::DatabaseUnavailable)?;
@@ -478,11 +490,12 @@ impl RecoveringStore {
             .next_audit_sequence
             .checked_add(1)
             .ok_or(StoreError::IntegrityCheckFailed)?;
-        let policy_digest = loaded
-            .snapshot
-            .effective_policy_digest()
-            .ok_or(StoreError::IntegrityCheckFailed)?
-            .to_string();
+        let policy_digest = match after_snapshot.persisted_state() {
+            PersistedLeaseState::Revoked { authority, .. } => {
+                authority.effective_policy_digest().to_string()
+            }
+            _ => return Err(StoreError::IntegrityCheckFailed),
+        };
         let audit_insert = transaction
             .execute(
                 "INSERT INTO audit_events (
@@ -557,7 +570,7 @@ impl RecoveringStore {
             self.core.latch_cleanup_failure(profile_uid, error);
         }
         Ok(RecoveryMutationResult::new(
-            crate::automation::contracts::LeaseStatus::Revoked,
+            LeaseStatus::Revoked,
             lease_row_version,
             released,
             true,

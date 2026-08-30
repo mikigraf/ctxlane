@@ -788,7 +788,7 @@ mod tests {
         let fixture = Fixture::new();
         let mut store = fixture.ready();
         let prepared = PreparedExecution::new(
-            "lease_missing_abort_graph".to_owned(),
+            "lease_0000000000000000000000000Z".to_owned(),
             "session_missing_abort_graph".to_owned(),
             "process_missing_abort_graph".to_owned(),
             "request-missing-abort-graph".to_owned(),
@@ -823,7 +823,7 @@ mod tests {
         fixture: &Fixture,
         request_id: &str,
         revoke: bool,
-    ) -> (super::super::ReadyStore, LeaseId, Box<HeldFixedHarness>) {
+    ) -> (ReadyStore, LeaseId, Box<HeldFixedHarness>) {
         let mut store = fixture.ready();
         let request = fixture.request(request_id);
         let authenticated_caller = caller();
@@ -838,7 +838,7 @@ mod tests {
             None,
             [3, 4, 5, 6],
         );
-        let request_control = super::super::AuthenticatedRequestControl::new(
+        let request_control = AuthenticatedRequestControl::new(
             &lease_id,
             requested_version,
             &authenticated_caller,
@@ -860,7 +860,7 @@ mod tests {
         })
         .unwrap_or_else(|error| panic!("execution request ID: {error}"));
         let service_generation = store.service_clock_generation();
-        let mut held = match store
+        let held = match store
             .admit_fixed_harness_session_authenticated(
                 &lease_id,
                 &authenticated_caller,
@@ -872,11 +872,11 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("admit fixed harness: {error:?}"))
         {
-            super::super::FixedHarnessAdmission::Started(held) => held,
-            super::super::FixedHarnessAdmission::AlreadyJournaled => {
+            FixedHarnessAdmission::Started(held) => held,
+            FixedHarnessAdmission::AlreadyJournaled => {
                 panic!("fresh fixture unexpectedly replayed fixed harness admission")
             }
-            super::super::FixedHarnessAdmission::CleanupPending { .. } => {
+            FixedHarnessAdmission::CleanupPending { .. } => {
                 panic!("healthy fixture unexpectedly required cleanup custody")
             }
         };

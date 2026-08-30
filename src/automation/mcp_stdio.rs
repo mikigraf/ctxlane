@@ -391,7 +391,7 @@ mod tests {
             &expected
         )
         .is_ok());
-        assert!(validate_response(br#"[1]"#, &expected).is_err());
+        assert!(validate_response(br"[1]", &expected).is_err());
         assert!(validate_response(br#"{"jsonrpc":"1.0"}"#, &expected).is_err());
         assert!(
             validate_response(
@@ -589,18 +589,18 @@ mod tests {
                 .unwrap_or_else(|_| panic!("clock"))
                 .as_nanos()
         ));
-        std::fs::create_dir(&root).unwrap_or_else(|error| panic!("create test directory: {error}"));
+        fs::create_dir(&root).unwrap_or_else(|error| panic!("create test directory: {error}"));
         let _cleanup = CleanupPath(root.clone());
         let path = root.join("service.sock");
         let listener =
             UnixListener::bind(&path).unwrap_or_else(|error| panic!("bind test socket: {error}"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .unwrap_or_else(|error| panic!("chmod test socket: {error}"));
         let before = snapshot_service_socket(&path).unwrap_or_else(|_| panic!("initial snapshot"));
         drop(listener);
         let listener =
             UnixListener::bind(&path).unwrap_or_else(|error| panic!("rebind test socket: {error}"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .unwrap_or_else(|error| panic!("chmod replacement socket: {error}"));
         let after =
             snapshot_service_socket(&path).unwrap_or_else(|_| panic!("replacement snapshot"));
@@ -622,21 +622,21 @@ mod tests {
             .unwrap_or_else(|error| panic!("create socket snapshot fixture: {error}"));
         let path = temporary.path().join("controller.sock");
 
-        std::fs::write(&path, b"not a socket")
+        fs::write(&path, b"not a socket")
             .unwrap_or_else(|error| panic!("write regular-file fixture: {error}"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .unwrap_or_else(|error| panic!("secure regular-file fixture: {error}"));
         assert!(snapshot_service_socket(&path).is_err());
-        std::fs::remove_file(&path)
+        fs::remove_file(&path)
             .unwrap_or_else(|error| panic!("remove regular-file fixture: {error}"));
 
         let listener =
             UnixListener::bind(&path).unwrap_or_else(|error| panic!("bind mode fixture: {error}"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660))
             .unwrap_or_else(|error| panic!("widen socket mode: {error}"));
         assert!(snapshot_service_socket(&path).is_err());
         drop(listener);
-        std::fs::remove_file(&path).unwrap_or_else(|error| panic!("remove mode fixture: {error}"));
+        fs::remove_file(&path).unwrap_or_else(|error| panic!("remove mode fixture: {error}"));
 
         let target = temporary.path().join("target.sock");
         let target_listener = UnixListener::bind(&target)
@@ -644,15 +644,14 @@ mod tests {
         symlink(&target, &path).unwrap_or_else(|error| panic!("create socket symlink: {error}"));
         assert!(snapshot_service_socket(&path).is_err());
         drop(target_listener);
-        std::fs::remove_file(&path)
-            .unwrap_or_else(|error| panic!("remove socket symlink: {error}"));
+        fs::remove_file(&path).unwrap_or_else(|error| panic!("remove socket symlink: {error}"));
 
         let parent_listener = UnixListener::bind(&path)
             .unwrap_or_else(|error| panic!("bind parent-mode fixture: {error}"));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .unwrap_or_else(|error| panic!("secure parent-mode socket: {error}"));
         assert!(snapshot_service_socket(&path).is_ok());
-        std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o702))
+        fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o702))
             .unwrap_or_else(|error| panic!("widen socket parent mode: {error}"));
         assert!(snapshot_service_socket(&path).is_err());
         drop(parent_listener);
@@ -664,7 +663,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl Drop for CleanupPath {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 

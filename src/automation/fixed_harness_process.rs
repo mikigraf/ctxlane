@@ -444,7 +444,7 @@ pub(crate) fn launch<T: AdmissionToken>(
                 FixedHarnessProcessError::RequestDeadlineExceeded,
             )
         })?;
-        let mut child = Command::new(&canonical_executable)
+        let child = Command::new(&canonical_executable)
             .arg(FIXED_PROVIDER_ARGUMENT)
             .env_clear()
             .current_dir(FIXED_PROVIDER_WORKING_DIRECTORY)
@@ -583,7 +583,7 @@ fn resolve_spawn_failure(
 }
 
 #[cfg(target_os = "linux")]
-fn bounded_reap(child: &mut std::process::Child) -> Option<()> {
+fn bounded_reap(child: &mut Child) -> Option<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
     loop {
         match child.try_wait() {
@@ -992,8 +992,8 @@ mod tests {
                 current,
             ),
             Err(FixedHarnessLaunchFailure::AfterSpawnReaped(
-                FixedHarnessProcessError::ObservationUnavailable
-            )) | Err(FixedHarnessLaunchFailure::AfterSpawnUnresolved {
+                FixedHarnessProcessError::ObservationUnavailable,
+            ) | FixedHarnessLaunchFailure::AfterSpawnUnresolved {
                 primary: FixedHarnessProcessError::ObservationUnavailable,
                 ..
             })
@@ -1063,7 +1063,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn unresolved_post_spawn_custody_proves_reap_before_release() {
-        let child = std::process::Command::new("/bin/sleep")
+        let child = Command::new("/bin/sleep")
             .arg("30")
             .spawn()
             .unwrap_or_else(|error| panic!("spawn custody fixture: {error}"));

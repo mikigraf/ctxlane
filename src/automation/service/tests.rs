@@ -287,7 +287,7 @@ fn status_reflects_socket_state() {
 #[cfg(target_os = "linux")]
 fn listener_binds_and_cleans_only_its_path() {
     use super::LinuxServiceListener;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let tmpdir = tempfile::TempDir::new().expect("create tmpdir");
     let socket_path = tmpdir.path().join("controller.sock");
     let listener = LinuxServiceListener::bind(&socket_path, 2).expect("bind listener");

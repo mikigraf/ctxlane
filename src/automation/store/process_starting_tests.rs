@@ -245,7 +245,7 @@ fn happy_starting_is_exact_revision_without_audit_or_lease_mutation() {
         .test_connection_mut()
         .execute_batch(
             "DROP TRIGGER lease_process_revisions_immutable_update;
-             UPDATE lease_process_revisions SET session_action = 'DELETE'
+             UPDATE lease_process_revisions SET session_action = 'RECONNECT'
              WHERE row_version = 1;
              CREATE TRIGGER lease_process_revisions_immutable_update
              BEFORE UPDATE ON lease_process_revisions

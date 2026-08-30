@@ -60,6 +60,11 @@ fn expiry_before_profile_fence_creation_has_no_external_or_durable_effect() {
         .unwrap_or_else(|error| panic!("install deadline: {error:?}"));
 
     assert_eq!(
+        store.replay_acquire_before_authorization(&request, &caller(), &host()),
+        Ok(None),
+        "the service's replay-only gate must not turn expiry into a commit refusal"
+    );
+    assert_eq!(
         store.begin_acquire(
             &request,
             &caller(),

@@ -61,12 +61,13 @@ fn prior_generation_launch_intent_without_birth_is_aborted_before_supervisor() {
         "d000000000000000000000000000000000000000000000000000000000000007",
         "v1.0",
     );
+    let preparation_clock = clock(&store, "2026-08-22T10:00:04Z", 102);
     let input = ExecutionPreparationInput::new(
         &lease_id,
         requested_version + 1,
         &lease_control,
         &policy,
-        &clock(&store, "2026-08-22T10:00:04Z", 102),
+        &preparation_clock,
         &execution_request_id,
         &binding,
     )

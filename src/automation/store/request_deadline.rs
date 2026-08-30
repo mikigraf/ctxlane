@@ -48,10 +48,12 @@ thread_local! {
     static TEST_PAUSE_BEFORE_PROCESS_SPAWN: RefCell<Option<std::time::Duration>> = const { RefCell::new(None) };
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct RequestDeadlineGuard {
     state: Arc<RequestDeadlineState>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn install(
     connection: &rusqlite::Connection,
     deadline: Instant,
@@ -78,6 +80,7 @@ pub(super) fn install(
     Ok(RequestDeadlineGuard { state })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn clear(
     connection: &rusqlite::Connection,
     guard: &RequestDeadlineGuard,
@@ -133,6 +136,7 @@ pub(crate) fn compensate<T>(effect: impl FnOnce() -> T) -> T {
     effect()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn map_commit_error(error: rusqlite::Error) -> StoreError {
     let exact_hook_refusal = matches!(
@@ -181,7 +185,7 @@ pub(crate) fn test_pause_before_process_spawn() {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     #![allow(clippy::expect_used, clippy::unchecked_time_subtraction)]
 

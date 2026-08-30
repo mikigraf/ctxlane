@@ -85,11 +85,10 @@ mod recovery_failure_tests;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod recovery_mutation;
 mod recovery_types;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod request_deadline;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use request_deadline::{RequestDeadlineGuard, RequestDeadlineOutcome};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use request_deadline::RequestDeadlineGuard;
+pub(crate) use request_deadline::RequestDeadlineOutcome;
 pub(crate) use request_deadline::{
     check_external_effect as check_request_deadline_before_effect,
     compensate as compensate_expired_request,
@@ -136,11 +135,38 @@ pub(crate) enum FixedHarnessExecutionStatus {
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Debug)]
-pub(crate) struct HeldFixedHarness;
+pub(crate) struct HeldFixedHarness {
+    cleanup_causes: Vec<StoreError>,
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl HeldFixedHarness {
+    pub(crate) const fn is_unresolved_custody(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn take_cleanup_causes(&mut self) -> Vec<StoreError> {
+        std::mem::take(&mut self.cleanup_causes)
+    }
+
+    pub(crate) fn push_cleanup_cause(&mut self, cause: StoreError) {
+        self.cleanup_causes.push(cause);
+    }
+}
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) enum FixedHarnessAdmission {
     Started(Box<HeldFixedHarness>),
+    CleanupPending {
+        held: Box<HeldFixedHarness>,
+        primary: StoreError,
+    },
     AlreadyJournaled,
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FixedHarnessFinalization {
+    Finished,
+    RetryUnresolved(StoreError),
+    RecoverySealed(StoreError),
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports)]
@@ -149,7 +175,6 @@ pub(crate) use lifecycle_journal::{
     LifecycleOperationReceipt, LifecycleOperationReservation,
 };
 pub(crate) use lifecycle_types::LeaseInspection;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports)]
 pub(crate) use lifecycle_types::{
     AuthenticatedLifecycleContext, AuthenticatedRequestControl, CapacityReleaseResult,

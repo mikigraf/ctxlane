@@ -318,6 +318,7 @@ fn handle_lease_renew(
     request_id: &McpRequestId,
     params: &crate::automation::mcp::contracts::LeaseRenewParams,
     _now: &crate::automation::lease::ClockSample,
+    _request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
 ) -> Result<Vec<u8>, ServiceError> {
     handle_lifecycle_mutation_refusal(
         request_id,

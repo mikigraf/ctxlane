@@ -132,6 +132,14 @@ impl ReadyStore {
         Err(StoreError::UnsupportedPlatform)
     }
 
+    pub(crate) fn finalize_fixed_harness(
+        &mut self,
+        _held: &mut super::HeldFixedHarness,
+        _now: &ClockSample,
+    ) -> super::FixedHarnessFinalization {
+        super::FixedHarnessFinalization::RecoverySealed(StoreError::UnsupportedPlatform)
+    }
+
     pub(crate) fn replay_acquire_before_authorization(
         &mut self,
         _request: &crate::automation::contracts::IdentityLeaseRequest,
@@ -162,6 +170,15 @@ impl ReadyStore {
         _caller: &CallerSubject,
         _host: &HostIdentity,
     ) -> Result<super::LeaseInspection, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
+    }
+
+    pub(crate) fn authenticated_request_for_lifecycle(
+        &mut self,
+        _lease_id: &LeaseId,
+        _caller: &CallerSubject,
+        _host: &HostIdentity,
+    ) -> Result<IdentityLeaseRequest, StoreError> {
         Err(StoreError::UnsupportedPlatform)
     }
 
