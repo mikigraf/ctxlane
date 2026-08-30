@@ -4,6 +4,10 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## Unreleased
 
+No changes yet.
+
+## 0.3.0 - 2026-08-30
+
 ### Added
 
 - Added interactive dashboard forms for profile, context, and binding metadata. Use `a` to add, `e` to edit, `R` or `F2` to rename a profile or context or edit a binding path, and `d` to remove.
@@ -16,6 +20,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 - Advanced the sealed store to schema v3 with store-private transactional activation, renewal acknowledgement, close/revoke/error/expiration, four-dimensional capacity, terminal-only prior-generation recovery, and audited seven-day retention pruning. Fail-closed domain errors commit their resulting clock or terminal transition. These mechanics remain unwired and do not authenticate a caller, prove current policy/controller freshness, reconcile or launch processes, resume an old generation, or expose service authority.
 - Added a durable per-profile automation fence that precedes unresolved requests, retains legacy alias and UID lifecycle locks, and holds an exclusive or rigorously qualified shared resource lock per active lease. Ordinary standalone profile use and mutation refuse a fenced profile without opening the automation database; unrelated and metadata-only workflows remain independent.
 - Added a separate sealed, crate-internal `config/automation-authority.toml` checkpoint with a strict closed version-1, owner-private 1 MiB read-only loader, installation/host binding, exact service and controller scopes/ceilings, canonical Ed25519 work-order verification primitives, redacted views, macOS local-development evidence, and Linux connection-origin process/deployment attestation. It is unwired and exposes no operator command, listener, lease authority, or public API; unsupported targets refuse before authority-path filesystem access.
+- Added an explicit Linux-only automation service checkpoint, crate-private authenticated MCP dispatcher, optional STDIO connector, and schema-v4 process journaling and recovery. Mutating and execution surfaces require an explicit source build with the `unqualified-automation` feature, remain fail-closed, and do not claim production qualification.
+- Added a credential-free fixed fake-harness execution bridge for synthetic lifecycle qualification. Native provider execution remains unavailable and `production_qualified` remains false.
 
 ### Changed
 
@@ -29,6 +35,11 @@ All notable changes are documented here. The project follows [Semantic Versionin
 - Added standalone boundary regressions that run ordinary CLI and real dashboard PTY flows beside deliberately invalid would-be authority and lease-store files and prove neither file affects or is changed by standalone operation.
 - Doctor now reports disabled/eligible automation policy, warns when either explicit exception is acknowledged, and reduces environment, role, and caller scopes to counts. This is policy visibility, not lease readiness.
 
+### Fixed
+
+- Hardened bounded service transport, request deadlines, child custody and reaping, drain/finalization, and process-journal recovery so uncertain cleanup remains explicit and fails closed.
+- Qualified platform-gated automation code across Linux, macOS, and Windows and corrected native CI race handling without widening the supported runtime surface.
+
 ### Security
 
 - Kept dashboard forms metadata-only. They never read or delete keyring credentials and never start a vendor CLI. Dashboard profile removal retains its keyring credential and leaves immutable managed vendor state detached in place without automatic reuse or cleanup.
@@ -37,6 +48,7 @@ All notable changes are documented here. The project follows [Semantic Versionin
 - Kept Linux peer/process evidence verifier-ineligible and classified as connection-origin attestation only. Runtime requires atomic `SO_PEERPIDFD` support, and any future listener must add `SO_PASSCRED` plus matching per-frame `SCM_CREDENTIALS` before a Linux request can carry authority; macOS remains explicitly opt-in and development-unqualified.
 - Bound profile lifecycle and vendor-home locking to immutable profile UIDs across renames, and retire removed UIDs so they cannot be reused.
 - Refused `ctxlane env` for contexts selecting Codex WIF so an exported `CODEX_HOME` cannot bypass the unqualified native-runtime boundary.
+- Sealed Linux fixed-harness child descriptor tables before `exec` while retaining post-exec `/proc` attestation, preventing ambient supervisor descriptors from crossing into the credential-free harness.
 
 ## 0.2.0 - 2026-08-21
 

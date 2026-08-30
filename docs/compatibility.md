@@ -128,7 +128,7 @@ Native keyrings may prompt for unlock or consent. `--non-interactive` therefore 
 
 ### Repository settings
 
-To prevent a selected credential from being rerouted or exfiltrated, runs reject competing credential/endpoint settings and inspected startup repository command hooks. This can make a repository that intentionally uses a custom provider, MCP command, hook, or notification incompatible with `ctxlane run`. There is no bypass in `0.2.0`. Claude may still discover descendant `.claude` definitions after navigating or editing deeper paths during a live session; blocked `--add-dir` and subprocess credential scrubbing mitigate but do not eliminate that residual code-execution surface.
+To prevent a selected credential from being rerouted or exfiltrated, runs reject competing credential/endpoint settings and inspected startup repository command hooks. This can make a repository that intentionally uses a custom provider, MCP command, hook, or notification incompatible with `ctxlane run`. There is no bypass in `0.3.0`. Claude may still discover descendant `.claude` definitions after navigating or editing deeper paths during a live session; blocked `--add-dir` and subprocess credential scrubbing mitigate but do not eliminate that residual code-execution surface.
 
 ### Schema migration
 

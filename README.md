@@ -336,7 +336,7 @@ Read [CI and automation](docs/ci.md) before adding credentials to a workflow.
 The boundary has limits:
 
 - Local logout clears supported local state. It does not prove remote revocation.
-- Switching Claude's own native macOS Keychain login state is outside version `0.2.0`. This does not refer to setup tokens that `ctxlane` stores in Keychain.
+- Switching Claude's own native macOS Keychain login state is outside version `0.3.0`. This does not refer to setup tokens that `ctxlane` stores in Keychain.
 - Codex `keyring` and `auto` store isolation is defined by Codex and the operating system.
 - Startup repository checks are not a sandbox. Claude can discover some descendant `.claude` definitions later in an interactive session.
 - Same-user malware, a compromised vendor CLI, and administrator or root access are outside the protection boundary.

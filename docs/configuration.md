@@ -187,7 +187,7 @@ Bindings are canonical absolute directories. The nearest ancestor binding wins. 
 
 ## Child environment policy
 
-`ctxlane run` clears the child environment and reconstructs it from inherited variables plus the selected profile. It removes current and legacy wrapper selectors, vendor-prefixed variables, profile/home selectors, process-loader/interpreter injection controls, proxy and custom CA controls, and unsafe `PATH` entries before adding only wrapper-selected inputs. Claude receives its selected authentication input plus subprocess scrubbing; Codex static credentials are delivered through official stdin login and are absent from the main child environment. Configure required corporate routing in a trusted system/vendor installation; arbitrary inherited proxy or CA overrides are intentionally unsupported in `0.2.0`.
+`ctxlane run` clears the child environment and reconstructs it from inherited variables plus the selected profile. It removes current and legacy wrapper selectors, vendor-prefixed variables, profile/home selectors, process-loader/interpreter injection controls, proxy and custom CA controls, and unsafe `PATH` entries before adding only wrapper-selected inputs. Claude receives its selected authentication input plus subprocess scrubbing; Codex static credentials are delivered through official stdin login and are absent from the main child environment. Configure required corporate routing in a trusted system/vendor installation; arbitrary inherited proxy or CA overrides are intentionally unsupported in `0.3.0`.
 
 The child inherits stdio, and forwarded arguments remain an argument vector. No shell parses them. Vendor exit codes are returned to the caller; Unix signals are mapped to the usual `128 + signal` convention.
 
