@@ -28,8 +28,9 @@ pub(crate) use profile_fence::{
     ProfileAutomationResourceGuard, ProfileAutomationResourceMode, ProfileFenceRefusal,
     acquire_profile_automation_resource, ensure_profile_automation_unfenced,
     extend_profile_automation_recovery_fence_alias, prepare_profile_automation_fence,
-    prepare_profile_automation_recovery_fence, profile_automation_fence_presence,
-    recover_profile_automation_fences, validate_profile_automation_fence_profile,
+    prepare_profile_automation_fence_with_effect_gate, prepare_profile_automation_recovery_fence,
+    profile_automation_fence_presence, recover_profile_automation_fences,
+    validate_profile_automation_fence_profile,
 };
 pub use storage::write_secure_text;
 pub(crate) use storage::{

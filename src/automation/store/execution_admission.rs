@@ -13,7 +13,8 @@ use crate::automation::policy::EffectivePolicy;
 
 use super::process_journal_types::{
     ExecutionConfigBinding, ExecutionPreparationInput, ExecutionPreparationOutcome,
-    ExecutionRequestId, ProcessStopDisposition, ProtocolVersion, StartingExecution,
+    ExecutionRequestId, PreparedExecution, ProcessBirthEvidence, ProcessStopDisposition,
+    ProtocolVersion, StartingExecution,
 };
 use super::{CommittedMutation, StoreError};
 
@@ -37,19 +38,68 @@ pub(crate) enum FixedHarnessExecutionStatus {
 /// durably recorded `STARTING`.  The process and journal token are deliberately
 /// opaque to callers outside the store; only the store can finalize them.
 pub(crate) struct HeldFixedHarness {
-    starting: Option<StartingExecution>,
+    custody: Option<HarnessJournalCustody>,
     process: Option<Box<FixedHarnessProcess>>,
+    unresolved_spawn:
+        Option<Box<crate::automation::fixed_harness_process::UnresolvedFixedHarnessSpawn>>,
     binding: HarnessBinding,
+    cleanup_causes: Vec<StoreError>,
+}
+
+enum HarnessJournalCustody {
+    Started(StartingExecution),
+    PreparedCleanup {
+        prepared: PreparedExecution,
+        birth: Option<ProcessBirthEvidence>,
+        abort_class: super::process_journal::abort::LaunchAbortClass,
+    },
+    StartingCommitUnknown {
+        prepared: PreparedExecution,
+        birth: ProcessBirthEvidence,
+    },
+    /// Exact-child exit and reap are proven, but persisting the terminal launch
+    /// abort failed. No live authority remains, so this is recovery-sealed and
+    /// may be explicitly disposed while the store is still retained.
+    ReapedAbortPending {
+        prepared: PreparedExecution,
+        abort_class: super::process_journal::abort::LaunchAbortClass,
+    },
 }
 
 impl fmt::Debug for HeldFixedHarness {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("HeldFixedHarness")
-            .field("starting", &"<redacted>")
+            .field("custody", &"<redacted>")
             .field("process", &"<redacted>")
+            .field("unresolved_spawn", &"<redacted>")
             .field("binding", &"<redacted>")
             .finish()
+    }
+}
+
+impl HeldFixedHarness {
+    pub(crate) fn is_unresolved_custody(&self) -> bool {
+        self.unresolved_spawn.is_some()
+            || self
+                .process
+                .as_ref()
+                .is_some_and(|process| !process.reap_is_proven())
+            || matches!(
+                self.custody,
+                Some(
+                    HarnessJournalCustody::PreparedCleanup { .. }
+                        | HarnessJournalCustody::StartingCommitUnknown { .. }
+                )
+            )
+    }
+
+    pub(crate) fn take_cleanup_causes(&mut self) -> Vec<StoreError> {
+        std::mem::take(&mut self.cleanup_causes)
+    }
+
+    pub(crate) fn push_cleanup_cause(&mut self, cause: StoreError) {
+        self.cleanup_causes.push(cause);
     }
 }
 
@@ -57,7 +107,18 @@ impl fmt::Debug for HeldFixedHarness {
 /// represented as a launchable token.
 pub(crate) enum FixedHarnessAdmission {
     Started(Box<HeldFixedHarness>),
+    CleanupPending {
+        held: Box<HeldFixedHarness>,
+        primary: StoreError,
+    },
     AlreadyJournaled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FixedHarnessFinalization {
+    Finished,
+    RetryUnresolved(StoreError),
+    RecoverySealed(StoreError),
 }
 
 impl ExecutionAdmissionToken {
@@ -164,7 +225,9 @@ impl super::ReadyStore {
             .poll_exit()
             .map(|exit| exit.is_some())
             .map_err(|error| match error {
-                FixedHarnessProcessError::TerminationUnavailable => StoreError::DatabaseUnavailable,
+                FixedHarnessProcessError::TerminationUnavailable => {
+                    StoreError::TerminationUnavailable
+                }
                 FixedHarnessProcessError::ObservationUnavailable => {
                     StoreError::ObservationUnavailable
                 }
@@ -200,41 +263,6 @@ impl super::ReadyStore {
 
             self.prepare_execution(&input)
                 .map(|mutation| mutation.map_domain_result(ExecutionAdmissionToken::new))
-        }
-    }
-
-    /// Authenticate one execution request, bind it to the fresh resolver
-    /// policy, and pass the resulting one-shot token to the fixed harness
-    /// adapter.  The journal writer and all process identifiers stay inside
-    /// the store module.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn admit_fixed_harness_authenticated(
-        &mut self,
-        lease_id: &LeaseId,
-        caller: &crate::automation::contracts::CallerSubject,
-        host: &crate::automation::contracts::HostIdentity,
-        policy: &EffectivePolicy,
-        service_generation: crate::automation::lease::ServiceClockGeneration,
-        now: &ClockSample,
-        execution_request_id: &ExecutionRequestId,
-    ) -> Result<FixedHarnessExecutionStatus, StoreError> {
-        let outcome = self.admit_fixed_harness_session_authenticated(
-            lease_id,
-            caller,
-            host,
-            policy,
-            service_generation,
-            now,
-            execution_request_id,
-        )?;
-        match outcome {
-            FixedHarnessAdmission::Started(mut held) => {
-                self.finish_fixed_harness(&mut held, now)?;
-                Ok(FixedHarnessExecutionStatus::Started)
-            }
-            FixedHarnessAdmission::AlreadyJournaled => {
-                Ok(FixedHarnessExecutionStatus::AlreadyJournaled)
-            }
         }
     }
 
@@ -296,7 +324,7 @@ impl super::ReadyStore {
         };
 
         let mutation = self.admit_execution(&evidence)?;
-        let mut admission = mutation
+        let admission = mutation
             .into_domain_result()
             .map_err(|_| StoreError::InvalidTransition)?;
         let binding = HarnessBinding::new(
@@ -306,25 +334,82 @@ impl super::ReadyStore {
             request_digest,
         );
         let service_start = self.core.boot_identity.clone();
-        let outcome = self.launch_fixed_harness(
-            &mut admission,
-            &service_start,
-            now,
-            harness,
-            binding,
-            binding,
-        )?;
+        let outcome =
+            self.launch_fixed_harness(admission, &service_start, now, harness, binding, binding)?;
         match outcome {
             fixed_harness_adapter::FixedHarnessLaunchOutcome::Started(starting, process) => {
                 Ok(FixedHarnessAdmission::Started(Box::new(HeldFixedHarness {
-                    starting: Some(starting),
+                    custody: Some(HarnessJournalCustody::Started(starting)),
                     process: Some(process),
+                    unresolved_spawn: None,
                     binding,
+                    cleanup_causes: Vec::new(),
                 })))
+            }
+            fixed_harness_adapter::FixedHarnessLaunchOutcome::CleanupPending {
+                prepared,
+                birth,
+                process,
+                unresolved_spawn,
+                commit_unknown,
+                reap_proven,
+                abort_class,
+                primary,
+                cleanup,
+                additional,
+            } => {
+                let mut cleanup_causes = Vec::new();
+                if let Some(cleanup) = cleanup {
+                    cleanup_causes.push(cleanup);
+                }
+                if let Some(additional) = additional {
+                    cleanup_causes.push(additional);
+                }
+                let custody = if commit_unknown {
+                    HarnessJournalCustody::StartingCommitUnknown {
+                        prepared,
+                        birth: birth.ok_or(StoreError::IntegrityCheckFailed)?,
+                    }
+                } else if reap_proven {
+                    HarnessJournalCustody::ReapedAbortPending {
+                        prepared,
+                        abort_class,
+                    }
+                } else {
+                    HarnessJournalCustody::PreparedCleanup {
+                        prepared,
+                        birth,
+                        abort_class,
+                    }
+                };
+                Ok(FixedHarnessAdmission::CleanupPending {
+                    held: Box::new(HeldFixedHarness {
+                        custody: Some(custody),
+                        process,
+                        unresolved_spawn,
+                        binding,
+                        cleanup_causes,
+                    }),
+                    primary,
+                })
             }
             fixed_harness_adapter::FixedHarnessLaunchOutcome::AlreadyJournaled => {
                 Ok(FixedHarnessAdmission::AlreadyJournaled)
             }
+        }
+    }
+
+    pub(crate) fn finalize_fixed_harness(
+        &mut self,
+        held: &mut HeldFixedHarness,
+        now: &ClockSample,
+    ) -> FixedHarnessFinalization {
+        match self.finish_fixed_harness(held, now) {
+            Ok(()) => FixedHarnessFinalization::Finished,
+            Err(error) if held.is_unresolved_custody() => {
+                FixedHarnessFinalization::RetryUnresolved(error)
+            }
+            Err(error) => FixedHarnessFinalization::RecoverySealed(error),
         }
     }
 
@@ -336,11 +421,30 @@ impl super::ReadyStore {
         held: &mut HeldFixedHarness,
         now: &ClockSample,
     ) -> Result<(), StoreError> {
+        match held.custody.as_mut() {
+            Some(HarnessJournalCustody::PreparedCleanup { .. }) => {
+                return self.finish_prepared_cleanup(held, now);
+            }
+            Some(HarnessJournalCustody::StartingCommitUnknown { .. }) => {
+                return self.finish_uncertain_starting_cleanup(held, now);
+            }
+            Some(HarnessJournalCustody::ReapedAbortPending { .. }) => {
+                return self.finish_reaped_abort_pending(held, now);
+            }
+            Some(HarnessJournalCustody::Started(_)) => {}
+            None => return Err(StoreError::InvalidTransition),
+        }
+        if let Some(spawn) = held.unresolved_spawn.as_mut() {
+            spawn
+                .cancel_and_reap()
+                .map_err(fixed_harness_adapter::map_process_error)?;
+            held.unresolved_spawn = None;
+            return Err(StoreError::RecoveryRequired);
+        }
         let mut process = held.process.take().ok_or(StoreError::InvalidTransition)?;
-        let starting = held
-            .starting
-            .as_mut()
-            .ok_or(StoreError::InvalidTransition)?;
+        let Some(HarnessJournalCustody::Started(starting)) = held.custody.as_mut() else {
+            return Err(StoreError::InvalidTransition);
+        };
         let externally_exited = match process.poll_exit() {
             Ok(Some(exit)) => !exit.was_requested(),
             Ok(None) => false,
@@ -358,6 +462,10 @@ impl super::ReadyStore {
         let mut stop = match self.request_stop_starting(starting, &disposition, now) {
             Ok(stop) => stop,
             Err(error) => {
+                if let Err(cleanup) = process.cancel() {
+                    held.cleanup_causes
+                        .push(fixed_harness_adapter::map_process_error(cleanup));
+                }
                 held.process = Some(process);
                 return Err(error);
             }
@@ -391,7 +499,8 @@ impl super::ReadyStore {
             };
         match self.record_verified_exit(&mut stop, &proof) {
             Ok(_) => {
-                held.starting = None;
+                held.custody = None;
+                held.cleanup_causes.clear();
                 Ok(())
             }
             Err(error) => {
@@ -400,13 +509,153 @@ impl super::ReadyStore {
             }
         }
     }
+
+    fn finish_prepared_cleanup(
+        &mut self,
+        held: &mut HeldFixedHarness,
+        now: &ClockSample,
+    ) -> Result<(), StoreError> {
+        let cancellation = if let Some(spawn) = held.unresolved_spawn.as_mut() {
+            spawn.cancel_and_reap()
+        } else {
+            held.process
+                .as_mut()
+                .ok_or(StoreError::InvalidTransition)?
+                .cancel()
+                .map(|_| ())
+        };
+        if let Err(cancel_error) = cancellation {
+            let custody = held.custody.take().ok_or(StoreError::InvalidTransition)?;
+            let HarnessJournalCustody::PreparedCleanup {
+                mut prepared,
+                birth,
+                abort_class,
+            } = custody
+            else {
+                return Err(StoreError::InvalidTransition);
+            };
+            let Some(birth) = birth else {
+                held.custody = Some(HarnessJournalCustody::PreparedCleanup {
+                    prepared,
+                    birth: None,
+                    abort_class,
+                });
+                return Err(fixed_harness_adapter::map_process_error(cancel_error));
+            };
+            match self.ensure_exact_starting(&mut prepared, &birth) {
+                Ok(starting) => {
+                    held.custody = Some(HarnessJournalCustody::Started(starting));
+                    // The exact birth is now durably STARTING. The process is
+                    // recovery-sealed even though this cancellation failed.
+                    return Err(fixed_harness_adapter::map_process_error(cancel_error));
+                }
+                Err(error) => {
+                    let commit_unknown = !prepared.is_available();
+                    held.custody = Some(if commit_unknown {
+                        HarnessJournalCustody::StartingCommitUnknown { prepared, birth }
+                    } else {
+                        HarnessJournalCustody::PreparedCleanup {
+                            prepared,
+                            birth: Some(birth),
+                            abort_class,
+                        }
+                    });
+                    return Err(error);
+                }
+            }
+        }
+        let custody = held.custody.take().ok_or(StoreError::InvalidTransition)?;
+        let HarnessJournalCustody::PreparedCleanup {
+            prepared,
+            abort_class,
+            ..
+        } = custody
+        else {
+            return Err(StoreError::InvalidTransition);
+        };
+        held.process = None;
+        held.unresolved_spawn = None;
+        held.custody = Some(HarnessJournalCustody::ReapedAbortPending {
+            prepared,
+            abort_class,
+        });
+        self.finish_reaped_abort_pending(held, now)
+    }
+
+    fn finish_reaped_abort_pending(
+        &mut self,
+        held: &mut HeldFixedHarness,
+        now: &ClockSample,
+    ) -> Result<(), StoreError> {
+        let Some(HarnessJournalCustody::ReapedAbortPending {
+            prepared,
+            abort_class,
+        }) = held.custody.as_mut()
+        else {
+            return Err(StoreError::InvalidTransition);
+        };
+        super::request_deadline::compensate(|| {
+            self.record_launch_abort(prepared, now, *abort_class)
+        })?;
+        held.custody = None;
+        held.cleanup_causes.clear();
+        Ok(())
+    }
+
+    fn finish_uncertain_starting_cleanup(
+        &mut self,
+        held: &mut HeldFixedHarness,
+        now: &ClockSample,
+    ) -> Result<(), StoreError> {
+        let process = held.process.as_mut().ok_or(StoreError::InvalidTransition)?;
+        let cancellation = process.cancel();
+        let custody = held.custody.take().ok_or(StoreError::InvalidTransition)?;
+        let HarnessJournalCustody::StartingCommitUnknown { prepared, birth } = custody else {
+            return Err(StoreError::InvalidTransition);
+        };
+        let mut prepared = prepared;
+        if let Err(cancel_error) = cancellation {
+            return match self.ensure_exact_starting(&mut prepared, &birth) {
+                Ok(starting) => {
+                    held.custody = Some(HarnessJournalCustody::Started(starting));
+                    Err(fixed_harness_adapter::map_process_error(cancel_error))
+                }
+                Err(error) => {
+                    held.custody =
+                        Some(HarnessJournalCustody::StartingCommitUnknown { prepared, birth });
+                    Err(error)
+                }
+            };
+        }
+
+        match self.read_back_exact_starting(&prepared, &birth) {
+            Ok(None) => {
+                prepared.restore_for_exact_starting_reconciliation();
+                held.process = None;
+                held.custody = Some(HarnessJournalCustody::ReapedAbortPending {
+                    prepared,
+                    abort_class: super::process_journal::abort::LaunchAbortClass::LaunchFailed,
+                });
+                self.finish_reaped_abort_pending(held, now)
+            }
+            Ok(Some(starting)) => {
+                held.custody = Some(HarnessJournalCustody::Started(starting));
+                self.finish_fixed_harness(held, now)
+            }
+            Err(error) => {
+                held.custody =
+                    Some(HarnessJournalCustody::StartingCommitUnknown { prepared, birth });
+                Err(error)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::activation_lifecycle_tests::{Fixture, caller, host, stamp};
+    use super::super::activation_lifecycle_tests::{Fixture, caller, clock, host, stamp};
     #[cfg(target_os = "linux")]
-    use super::super::activation_lifecycle_tests::{begin, clock, resolution};
+    use super::super::activation_lifecycle_tests::{begin, resolution};
     use super::super::process_journal_types::ExecutionRequestId;
     use super::*;
     #[cfg(target_os = "linux")]
@@ -534,6 +783,41 @@ mod tests {
         assert_eq!(evidence.validate(), Ok(()));
     }
 
+    #[test]
+    fn reaped_abort_persistence_failure_is_recovery_sealed_not_retry_unresolved() {
+        let fixture = Fixture::new();
+        let mut store = fixture.ready();
+        let prepared = PreparedExecution::new(
+            "lease_missing_abort_graph".to_owned(),
+            "session_missing_abort_graph".to_owned(),
+            "process_missing_abort_graph".to_owned(),
+            "request-missing-abort-graph".to_owned(),
+            1,
+        );
+        let binding = HarnessBinding::new(
+            store.service_clock_generation(),
+            FencingGeneration::from_value(1).unwrap_or_else(|_| panic!("fencing generation")),
+            Sha256Digest::hash(b"policy"),
+            Sha256Digest::hash(b"request"),
+        );
+        let mut held = HeldFixedHarness {
+            custody: Some(HarnessJournalCustody::ReapedAbortPending {
+                prepared,
+                abort_class: super::super::process_journal::abort::LaunchAbortClass::LaunchFailed,
+            }),
+            process: None,
+            unresolved_spawn: None,
+            binding,
+            cleanup_causes: Vec::new(),
+        };
+        let now = clock(&store, "2026-08-22T10:00:04Z", 102);
+        assert!(matches!(
+            store.finalize_fixed_harness(&mut held, &now),
+            FixedHarnessFinalization::RecoverySealed(StoreError::ConcurrentMutation)
+        ));
+        assert!(!held.is_unresolved_custody());
+    }
+
     #[cfg(target_os = "linux")]
     fn terminal_holder(
         fixture: &Fixture,
@@ -591,6 +875,9 @@ mod tests {
             super::super::FixedHarnessAdmission::Started(held) => held,
             super::super::FixedHarnessAdmission::AlreadyJournaled => {
                 panic!("fresh fixture unexpectedly replayed fixed harness admission")
+            }
+            super::super::FixedHarnessAdmission::CleanupPending { .. } => {
+                panic!("healthy fixture unexpectedly required cleanup custody")
             }
         };
 
@@ -765,7 +1052,10 @@ mod tests {
         let result =
             store.finish_fixed_harness(&mut held, &clock(&store, "2026-08-22T10:00:06Z", 104));
         assert_eq!(result, Err(StoreError::InvalidRequest));
-        assert!(held.starting.is_some(), "stop token must remain retained");
+        assert!(
+            matches!(held.custody, Some(HarnessJournalCustody::Started(_))),
+            "stop token must remain retained"
+        );
         assert!(
             held.process.is_some(),
             "live child holder must remain retained"

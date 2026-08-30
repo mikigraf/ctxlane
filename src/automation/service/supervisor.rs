@@ -65,8 +65,8 @@ pub(crate) enum SupervisorError {
     SignalRegistration,
 }
 
-/// A finalizer failure preserves resource-retention evidence but still moves
-/// to [`SupervisorState::Stopped`], making the attempt exactly once.
+/// A finalizer failure preserves resource-retention evidence and leaves the
+/// supervisor draining so unresolved custody can be retried.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum FinalizationError<E> {
     NotDraining,
@@ -83,7 +83,6 @@ pub(crate) enum FinalizationError<E> {
 pub(crate) struct ResourceRetention {
     listener_retained: bool,
     store_retained: bool,
-    held_fixed_harnesses: usize,
 }
 
 impl ResourceRetention {
@@ -91,7 +90,6 @@ impl ResourceRetention {
         Self {
             listener_retained: true,
             store_retained: true,
-            held_fixed_harnesses: 0,
         }
     }
 
@@ -103,11 +101,6 @@ impl ResourceRetention {
     #[must_use]
     pub(crate) const fn store_retained(self) -> bool {
         self.store_retained
-    }
-
-    #[must_use]
-    pub(crate) const fn held_fixed_harnesses(self) -> usize {
-        self.held_fixed_harnesses
     }
 }
 
@@ -158,19 +151,6 @@ impl ServiceSupervisor {
         Ok(())
     }
 
-    /// Retain one opaque fixed-harness session until durable finalization.
-    pub(crate) fn retain_fixed_harness(&mut self) -> Result<(), SupervisorError> {
-        if self.state == SupervisorState::Stopped {
-            return Err(SupervisorError::InvalidTransition);
-        }
-        self.resources.held_fixed_harnesses = self
-            .resources
-            .held_fixed_harnesses
-            .checked_add(1)
-            .ok_or(SupervisorError::InvalidTransition)?;
-        Ok(())
-    }
-
     /// Request an idempotent drain from either startup or ready operation.
     ///
     /// Repeated requests never replace the first cause and never release the
@@ -192,9 +172,9 @@ impl ServiceSupervisor {
     ///
     /// The callback owns the concrete store operation and must return only
     /// after all currently held sessions have reached their durable terminal
-    /// state. On failure no resource-retention bit changes, but the supervisor
-    /// stops and never invokes the callback a second time. A stopped
-    /// supervisor is idempotent.
+    /// state. On failure no resource-retention bit changes and the supervisor
+    /// remains draining so unresolved exact-child custody can be retried. A
+    /// successful stopped supervisor is idempotent.
     pub(crate) fn finalize<F, E>(
         &mut self,
         finalize_held_harnesses: F,
@@ -206,18 +186,15 @@ impl ServiceSupervisor {
             SupervisorState::Starting | SupervisorState::Ready => {
                 Err(FinalizationError::NotDraining)
             }
-            SupervisorState::Draining => {
-                self.state = SupervisorState::Stopped;
-                match finalize_held_harnesses() {
-                    Ok(()) => {
-                        self.resources.listener_retained = false;
-                        self.resources.store_retained = false;
-                        self.resources.held_fixed_harnesses = 0;
-                        Ok(FinalizationOutcome::Stopped)
-                    }
-                    Err(error) => Err(FinalizationError::Failed(error)),
+            SupervisorState::Draining => match finalize_held_harnesses() {
+                Ok(()) => {
+                    self.state = SupervisorState::Stopped;
+                    self.resources.listener_retained = false;
+                    self.resources.store_retained = false;
+                    Ok(FinalizationOutcome::Stopped)
                 }
-            }
+                Err(error) => Err(FinalizationError::Failed(error)),
+            },
             SupervisorState::Stopped => Ok(FinalizationOutcome::AlreadyStopped),
         }
     }
@@ -373,10 +350,9 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn failed_finalization_is_attempted_exactly_once() {
+    fn failed_finalization_remains_draining_and_is_retryable() {
         let mut supervisor = supervisor();
         assert!(supervisor.mark_ready().is_ok());
-        assert!(supervisor.retain_fixed_harness().is_ok());
         assert_eq!(
             supervisor.request_drain(DrainTrigger::TerminationSignal),
             DrainOutcome::Started
@@ -384,10 +360,9 @@ mod tests {
 
         let result = supervisor.finalize(|| Err::<(), _>("store unavailable"));
         assert_eq!(result, Err(FinalizationError::Failed("store unavailable")));
-        assert_eq!(supervisor.state(), SupervisorState::Stopped);
+        assert_eq!(supervisor.state(), SupervisorState::Draining);
         assert!(supervisor.resources().listener_retained());
         assert!(supervisor.resources().store_retained());
-        assert_eq!(supervisor.resources().held_fixed_harnesses(), 1);
 
         let mut repeated = false;
         assert_eq!(
@@ -395,9 +370,12 @@ mod tests {
                 repeated = true;
                 Ok::<_, &str>(())
             }),
-            Ok(FinalizationOutcome::AlreadyStopped)
+            Ok(FinalizationOutcome::Stopped)
         );
-        assert!(!repeated, "a failed finalizer must not be invoked twice");
+        assert!(repeated, "draining custody must remain retryable");
+        assert_eq!(supervisor.state(), SupervisorState::Stopped);
+        assert!(!supervisor.resources().listener_retained());
+        assert!(!supervisor.resources().store_retained());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -405,7 +383,6 @@ mod tests {
     fn internal_failure_enters_the_same_durable_drain_path() {
         let mut supervisor = supervisor();
         assert!(supervisor.mark_ready().is_ok());
-        assert!(supervisor.retain_fixed_harness().is_ok());
         assert_eq!(
             supervisor.request_drain(DrainTrigger::InternalFailure),
             DrainOutcome::Started
@@ -418,7 +395,6 @@ mod tests {
             supervisor.finalize(|| Ok::<_, ()>(())),
             Ok(FinalizationOutcome::Stopped)
         );
-        assert_eq!(supervisor.resources().held_fixed_harnesses(), 0);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

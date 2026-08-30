@@ -17,7 +17,7 @@ pub(crate) use self::activation::ResolvedActivation;
 use self::activation::{
     AutomationActivationResolver, ProviderReadinessActivationResolver, readiness_refusal,
 };
-pub(crate) use self::error::{FinalizationFailures, ServiceError};
+pub(crate) use self::error::{FinalizationFailures, ServiceError, ServiceFailureCause};
 pub(crate) use self::observability::ServiceObservabilitySnapshot;
 use self::rate_limit::{RateLimitKind, ServiceRateLimiter};
 #[cfg(all(test, target_os = "linux"))]
@@ -51,9 +51,12 @@ pub(crate) enum ServiceLifecycleStatus {
 }
 pub(crate) struct AutomationService {
     authority: Arc<PreparedAuthority>,
-    store: ReadyStore,
     held_fixed_harnesses:
         std::collections::BTreeMap<crate::automation::contracts::LeaseId, HeldFixedHarness>,
+    collision_fixed_harness_custody: Vec<HeldFixedHarness>,
+    // Declared after holders so Rust's field drop order retains the store lock
+    // while every explicitly recovery-sealed holder is relinquished.
+    store: ReadyStore,
     activation_resolver: Option<Box<dyn AutomationActivationResolver>>,
     readiness_adapter:
         Option<Arc<dyn crate::automation::profile_readiness::ProviderReadinessAdapter>>,
@@ -97,6 +100,92 @@ fn attempt_all_finalizers<K: Clone>(
         }
     }
     (finished, failures)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HolderFinalizationDisposition {
+    Remove,
+    Retain,
+}
+
+/// An unresolved exact-child holder is always loop-fatal. The underlying
+/// store category may otherwise be request-local, but returning it directly
+/// could let the service continue dispatching while custody is still live.
+pub(crate) fn unresolved_custody_error(
+    error: crate::automation::store::StoreError,
+) -> ServiceError {
+    ServiceError::FatalDrainFailed {
+        primary: ServiceFailureCause::Store(error),
+        finalization: FinalizationFailures::default(),
+    }
+}
+
+pub(crate) fn record_fixed_harness_finalization(
+    outcome: crate::automation::store::FixedHarnessFinalization,
+    failures: &mut FinalizationFailures,
+) -> HolderFinalizationDisposition {
+    match outcome {
+        crate::automation::store::FixedHarnessFinalization::Finished => {
+            HolderFinalizationDisposition::Remove
+        }
+        crate::automation::store::FixedHarnessFinalization::RetryUnresolved(error) => {
+            failures.push(ServiceError::Store(error));
+            HolderFinalizationDisposition::Retain
+        }
+        crate::automation::store::FixedHarnessFinalization::RecoverySealed(error) => {
+            failures.push(ServiceError::Store(error));
+            HolderFinalizationDisposition::Remove
+        }
+    }
+}
+
+fn finalize_keyed_holders<K: Ord + Clone, V>(
+    holders: &mut std::collections::BTreeMap<K, V>,
+    mut finalize: impl FnMut(
+        &K,
+        &mut V,
+    ) -> (
+        Vec<crate::automation::store::StoreError>,
+        crate::automation::store::FixedHarnessFinalization,
+    ),
+) -> FinalizationFailures {
+    let keys: Vec<_> = holders.keys().cloned().collect();
+    let mut failures = FinalizationFailures::default();
+    for key in keys {
+        let Some(holder) = holders.get_mut(&key) else {
+            failures.push(ServiceError::StoreFailed);
+            continue;
+        };
+        let (queued_causes, outcome) = finalize(&key, holder);
+        for cause in queued_causes {
+            failures.push(ServiceError::Store(cause));
+        }
+        if record_fixed_harness_finalization(outcome, &mut failures)
+            == HolderFinalizationDisposition::Remove
+        {
+            holders.remove(&key);
+        }
+    }
+    failures
+}
+
+fn retain_or_collide<K: Ord, V>(
+    holders: &mut std::collections::BTreeMap<K, V>,
+    collisions: &mut Vec<V>,
+    key: K,
+    incoming: V,
+) -> bool {
+    use std::collections::btree_map::Entry;
+    match holders.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(incoming);
+            true
+        }
+        Entry::Occupied(_) => {
+            collisions.push(incoming);
+            false
+        }
+    }
 }
 
 /// Send one bounded execution-admission request over the private local
@@ -224,6 +313,7 @@ impl AutomationService {
             authority,
             store,
             held_fixed_harnesses: std::collections::BTreeMap::new(),
+            collision_fixed_harness_custody: Vec::new(),
             activation_resolver,
             readiness_adapter: None,
             rate_limiter: ServiceRateLimiter::new(),
@@ -347,19 +437,57 @@ impl AutomationService {
         &mut self,
         now: &ClockSample,
     ) -> FinalizationFailures {
-        let lease_ids: Vec<_> = self.held_fixed_harnesses.keys().cloned().collect();
-        let (finished, failures) = attempt_all_finalizers(lease_ids, |lease_id| {
-            let Some(held) = self.held_fixed_harnesses.get_mut(&lease_id) else {
-                return Err(ServiceError::StoreFailed);
-            };
-            self.store
-                .finish_fixed_harness(held, now)
-                .map_err(ServiceError::Store)
+        let (store, holders) = (&mut self.store, &mut self.held_fixed_harnesses);
+        let mut failures = finalize_keyed_holders(holders, |_lease_id, held| {
+            let queued_causes = held.take_cleanup_causes();
+            let outcome = store.finalize_fixed_harness(held, now);
+            (queued_causes, outcome)
         });
-        for lease_id in finished {
-            self.held_fixed_harnesses.remove(&lease_id);
+        let mut index = self.collision_fixed_harness_custody.len();
+        while index > 0 {
+            index -= 1;
+            let held = &mut self.collision_fixed_harness_custody[index];
+            for cause in held.take_cleanup_causes() {
+                failures.push(ServiceError::Store(cause));
+            }
+            let disposition = record_fixed_harness_finalization(
+                self.store.finalize_fixed_harness(held, now),
+                &mut failures,
+            );
+            if disposition == HolderFinalizationDisposition::Remove {
+                self.collision_fixed_harness_custody.swap_remove(index);
+            }
         }
         failures
+    }
+
+    pub(crate) fn has_unresolved_fixed_harness_custody(&self) -> bool {
+        self.held_fixed_harnesses
+            .values()
+            .any(HeldFixedHarness::is_unresolved_custody)
+            || self
+                .collision_fixed_harness_custody
+                .iter()
+                .any(HeldFixedHarness::is_unresolved_custody)
+    }
+
+    fn retain_fixed_harness_custody(
+        &mut self,
+        lease_id: crate::automation::contracts::LeaseId,
+        mut held: HeldFixedHarness,
+        collision_cause: Option<crate::automation::store::StoreError>,
+    ) -> bool {
+        if self.held_fixed_harnesses.contains_key(&lease_id)
+            && let Some(cause) = collision_cause
+        {
+            held.push_cleanup_cause(cause);
+        }
+        retain_or_collide(
+            &mut self.held_fixed_harnesses,
+            &mut self.collision_fixed_harness_custody,
+            lease_id,
+            held,
+        )
     }
 
     /// Finalize one harness after its lease has already reached a terminal
@@ -375,11 +503,19 @@ impl AutomationService {
         let Some(held) = self.held_fixed_harnesses.get_mut(lease_id) else {
             return Ok(());
         };
-        self.store
-            .finish_fixed_harness(held, now)
-            .map_err(ServiceError::from)?;
-        self.held_fixed_harnesses.remove(lease_id);
-        Ok(())
+        match self.store.finalize_fixed_harness(held, now) {
+            crate::automation::store::FixedHarnessFinalization::Finished => {
+                self.held_fixed_harnesses.remove(lease_id);
+                Ok(())
+            }
+            crate::automation::store::FixedHarnessFinalization::RetryUnresolved(error) => {
+                Err(unresolved_custody_error(error))
+            }
+            crate::automation::store::FixedHarnessFinalization::RecoverySealed(error) => {
+                self.held_fixed_harnesses.remove(lease_id);
+                Err(ServiceError::Store(error))
+            }
+        }
     }
 
     /// Reconcile children that exited without a service-issued stop.  The
@@ -405,10 +541,18 @@ impl AutomationService {
                 .held_fixed_harnesses
                 .get_mut(&lease_id)
                 .ok_or(ServiceError::StoreFailed)?;
-            self.store
-                .finish_fixed_harness(held, now)
-                .map_err(ServiceError::from)?;
-            self.held_fixed_harnesses.remove(&lease_id);
+            match self.store.finalize_fixed_harness(held, now) {
+                crate::automation::store::FixedHarnessFinalization::Finished => {
+                    self.held_fixed_harnesses.remove(&lease_id);
+                }
+                crate::automation::store::FixedHarnessFinalization::RetryUnresolved(error) => {
+                    return Err(unresolved_custody_error(error));
+                }
+                crate::automation::store::FixedHarnessFinalization::RecoverySealed(error) => {
+                    self.held_fixed_harnesses.remove(&lease_id);
+                    return Err(ServiceError::Store(error));
+                }
+            }
         }
         Ok(())
     }
@@ -425,6 +569,32 @@ impl AutomationService {
         timeout: ProbeTimeoutMilliseconds,
         now: &UtcTimestamp,
     ) -> Result<crate::automation::contracts::AutomationReadiness, ServiceError> {
+        self.evaluate_profile_readiness_with_deadline(
+            caller,
+            host,
+            profile_uid,
+            profile_ref,
+            environment,
+            role,
+            timeout,
+            now,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_profile_readiness_with_deadline(
+        &mut self,
+        caller: &CallerSubject,
+        host: &HostIdentity,
+        profile_uid: &crate::automation::contracts::ProfileUid,
+        profile_ref: &crate::automation::contracts::ProfileRef,
+        environment: &crate::automation::contracts::EnvironmentName,
+        role: AgentRole,
+        timeout: ProbeTimeoutMilliseconds,
+        now: &UtcTimestamp,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
+    ) -> Result<crate::automation::contracts::AutomationReadiness, ServiceError> {
         let started = Instant::now();
         let result = self.evaluate_profile_readiness_unobserved(
             caller,
@@ -435,6 +605,7 @@ impl AutomationService {
             role,
             timeout,
             now,
+            request_deadline,
         );
         self.observability
             .record_readiness(&result, started.elapsed());
@@ -458,6 +629,7 @@ impl AutomationService {
         role: AgentRole,
         timeout: ProbeTimeoutMilliseconds,
         now: &UtcTimestamp,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
     ) -> Result<crate::automation::contracts::AutomationReadiness, ServiceError> {
         // The limiter is generation-local and keyed only by typed caller and
         // host references.  It runs before any provider adapter or metadata
@@ -493,6 +665,7 @@ impl AutomationService {
                         .as_ref()
                         .ok_or(ServiceError::InvalidRequest)?,
                 ),
+                request_deadline,
             )
         } else {
             let profile = profile_ref
@@ -520,6 +693,7 @@ impl AutomationService {
                         timeout,
                         now,
                         Arc::new(adapter),
+                        request_deadline,
                     )
                 }
                 None => crate::automation::profile_readiness::evaluate_profile(
@@ -575,6 +749,7 @@ impl AutomationService {
         response.validate().map_err(|_| ServiceError::StoreFailed)?;
         Ok(response)
     }
+    #[allow(clippy::too_many_arguments)]
     fn activate_requested(
         &mut self,
         request: &IdentityLeaseRequest,
@@ -583,6 +758,7 @@ impl AutomationService {
         lease_id: &crate::automation::contracts::LeaseId,
         row_version: u64,
         now: &ClockSample,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
     ) -> Result<IdentityLeaseResponse, ServiceError> {
         let Some(resolver) = self.activation_resolver.as_ref() else {
             return self.refuse_requested(
@@ -595,7 +771,7 @@ impl AutomationService {
             );
         };
 
-        let activation = match resolver.resolve(request, verified, now) {
+        let activation = match resolver.resolve(request, verified, now, request_deadline) {
             Ok(activation) => activation,
             Err(refusal) => {
                 let refusal = if refusal == RefusalCode::CapacityExceeded {
@@ -663,8 +839,23 @@ impl AutomationService {
         request: &IdentityLeaseRequest,
         now: &ClockSample,
     ) -> Result<IdentityLeaseResponse, ServiceError> {
+        self.acquire_from_authenticated_request_with_deadline(message, request, now, None)
+    }
+
+    fn acquire_from_authenticated_request_with_deadline(
+        &mut self,
+        message: &AuthenticatedMessage<'_>,
+        request: &IdentityLeaseRequest,
+        now: &ClockSample,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
+    ) -> Result<IdentityLeaseResponse, ServiceError> {
         let started = Instant::now();
-        let result = self.acquire_from_authenticated_request_unobserved(message, request, now);
+        let result = self.acquire_from_authenticated_request_unobserved(
+            message,
+            request,
+            now,
+            request_deadline,
+        );
         self.observability
             .record_acquisition(&result, started.elapsed());
         result
@@ -675,6 +866,7 @@ impl AutomationService {
         message: &AuthenticatedMessage<'_>,
         request: &IdentityLeaseRequest,
         now: &ClockSample,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
     ) -> Result<IdentityLeaseResponse, ServiceError> {
         if let Some(response) = self.store.replay_acquire_before_authorization(
             request,
@@ -726,6 +918,7 @@ impl AutomationService {
             result.outcome().lease_id(),
             result.row_version(),
             now,
+            request_deadline,
         )
     }
     pub(crate) fn acquire_response_from_authenticated_message(
@@ -742,10 +935,23 @@ impl AutomationService {
         message: &AuthenticatedMessage<'_>,
         now: &ClockSample,
     ) -> Result<Vec<u8>, ServiceError> {
-        let client_request_id = parse_request(message.payload())
-            .ok()
-            .map(|request| request.client_request_id);
-        let outcome = self.acquire_response_from_authenticated_message(message, now);
+        self.acquire_wire_from_authenticated_message_with_deadline(message, now, None)
+    }
+
+    fn acquire_wire_from_authenticated_message_with_deadline(
+        &mut self,
+        message: &AuthenticatedMessage<'_>,
+        now: &ClockSample,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
+    ) -> Result<Vec<u8>, ServiceError> {
+        let request = parse_request(message.payload())?;
+        let client_request_id = Some(request.client_request_id.clone());
+        let outcome = self.acquire_from_authenticated_request_with_deadline(
+            message,
+            &request,
+            now,
+            request_deadline,
+        );
         if let Err(error) = &outcome
             && Self::fatal_channel_error(error)
         {
@@ -777,9 +983,14 @@ impl AutomationService {
         &mut self,
         message: &AuthenticatedMessage<'_>,
         now: &ClockSample,
+        request_deadline: crate::automation::profile_readiness::ProbeDeadline,
     ) -> Result<Vec<u8>, ServiceError> {
         if crate::automation::private_lifecycle::is_private_lifecycle_frame(message.payload()) {
-            return match self.private_lifecycle_wire_from_authenticated_message(message, now) {
+            return match self.private_lifecycle_wire_from_authenticated_message(
+                message,
+                now,
+                Some(request_deadline),
+            ) {
                 Ok(response) => Ok(response),
                 Err(error) if Self::fatal_channel_error(&error) => Err(error),
                 Err(_) => Ok(Vec::new()),
@@ -791,6 +1002,7 @@ impl AutomationService {
                 message,
                 message.payload(),
                 now,
+                request_deadline,
             ) {
                 Ok(response) => Ok(response),
                 Err(error) if Self::fatal_channel_error(&error) => Err(error),
@@ -805,7 +1017,12 @@ impl AutomationService {
             };
         }
         if crate::automation::mcp::is_mcp_frame(message.payload()) {
-            return match mcp::mcp_wire_from_authenticated_message(self, message, now) {
+            return match mcp::mcp_wire_from_authenticated_message_with_deadline(
+                self,
+                message,
+                now,
+                Some(request_deadline),
+            ) {
                 Ok(response) => Ok(response),
                 Err(error) if Self::fatal_channel_error(&error) => Err(error),
                 Err(_) => Ok(crate::automation::mcp::handle_service_failure(
@@ -813,7 +1030,11 @@ impl AutomationService {
                 )),
             };
         }
-        match self.acquire_wire_from_authenticated_message(message, now) {
+        match self.acquire_wire_from_authenticated_message_with_deadline(
+            message,
+            now,
+            Some(request_deadline),
+        ) {
             Ok(response) => Ok(response),
             Err(error) if Self::fatal_channel_error(&error) => Err(error),
             Err(error) => encode_automation_error(

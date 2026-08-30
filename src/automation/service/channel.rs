@@ -27,6 +27,14 @@ impl RequestDeadline {
     }
 }
 
+pub(super) fn send_if_current<T>(
+    deadline: RequestDeadline,
+    now: Instant,
+    send: impl FnOnce() -> T,
+) -> Option<T> {
+    deadline.run_if_current(now, send)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LoopWork {
     Pending,
@@ -470,6 +478,30 @@ mod tests {
                 .is_none()
         );
         assert_eq!(mutations, 1);
+        assert_eq!(sends, 0);
+    }
+
+    #[test]
+    fn expiry_between_clock_sampling_and_handler_runs_no_handler_effect() {
+        let start = Instant::now();
+        let deadline = RequestDeadline::at(start + Duration::from_millis(5));
+        let mut samples = 0;
+        let mut handler_effects = 0;
+        samples += 1;
+        let result = deadline.run_if_current(start + Duration::from_millis(5), || {
+            handler_effects += 1;
+        });
+        assert_eq!(samples, 1);
+        assert!(result.is_none());
+        assert_eq!(handler_effects, 0);
+    }
+
+    #[test]
+    fn expiry_at_send_syscall_boundary_runs_no_send_effect() {
+        let now = Instant::now();
+        let deadline = RequestDeadline::at(now);
+        let mut sends = 0;
+        assert!(send_if_current(deadline, now, || sends += 1).is_none());
         assert_eq!(sends, 0);
     }
 

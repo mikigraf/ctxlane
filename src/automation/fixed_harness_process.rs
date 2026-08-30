@@ -156,6 +156,89 @@ pub(crate) enum FixedHarnessProcessError {
     TerminationUnavailable,
 }
 
+pub(crate) enum FixedHarnessLaunchFailure {
+    BeforeSpawn(FixedHarnessProcessError),
+    AfterSpawnReaped(FixedHarnessProcessError),
+    AfterSpawnUnresolved {
+        custody: Box<UnresolvedFixedHarnessSpawn>,
+        primary: FixedHarnessProcessError,
+        cleanup: FixedHarnessProcessError,
+    },
+}
+
+impl fmt::Debug for FixedHarnessLaunchFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeSpawn(error) => formatter.debug_tuple("BeforeSpawn").field(error).finish(),
+            Self::AfterSpawnReaped(error) => formatter
+                .debug_tuple("AfterSpawnReaped")
+                .field(error)
+                .finish(),
+            Self::AfterSpawnUnresolved {
+                primary, cleanup, ..
+            } => formatter
+                .debug_struct("AfterSpawnUnresolved")
+                .field("custody", &"<redacted>")
+                .field("primary", primary)
+                .field("cleanup", cleanup)
+                .finish(),
+        }
+    }
+}
+
+pub(crate) struct UnresolvedFixedHarnessSpawn {
+    child: Child,
+    config: FixedHarnessConfig,
+    evidence: Option<ProcessJournalEvidence>,
+    #[cfg(target_os = "linux")]
+    unbound_pidfd: Option<process_supervisor::UnboundProcessPidfd>,
+}
+
+impl UnresolvedFixedHarnessSpawn {
+    #[must_use]
+    pub(crate) const fn evidence(&self) -> Option<ProcessJournalEvidence> {
+        self.evidence
+    }
+
+    pub(crate) fn cancel_and_reap(&mut self) -> Result<(), FixedHarnessProcessError> {
+        if self
+            .child
+            .try_wait()
+            .map_err(|_| FixedHarnessProcessError::ObservationUnavailable)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(FixedHarnessProcessError::UnsupportedPlatform);
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(pidfd) = self.unbound_pidfd.as_ref() {
+                pidfd.terminate_unverified().map_err(map_supervisor_error)?;
+            } else {
+                // Before attestation the still-owned Child is the exact
+                // process handle. It is the only fallback when pidfd opening
+                // itself failed; it is retained until wait proves reap.
+                self.child
+                    .kill()
+                    .map_err(|_| FixedHarnessProcessError::TerminationUnavailable)?;
+            }
+            bounded_reap(&mut self.child).ok_or(FixedHarnessProcessError::TerminationUnavailable)
+        }
+    }
+}
+
+impl fmt::Debug for UnresolvedFixedHarnessSpawn {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UnresolvedFixedHarnessSpawn")
+            .field("child", &"<redacted>")
+            .field("config", &self.config)
+            .field("evidence", &self.evidence.map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// A running fixed fake-provider process and its sealed journal evidence.
 pub(crate) struct FixedHarnessProcess {
     child: Child,
@@ -185,6 +268,11 @@ impl FixedHarnessProcess {
     #[must_use]
     pub(crate) const fn status(&self) -> FixedHarnessProcessStatus {
         self.status
+    }
+
+    #[must_use]
+    pub(crate) const fn reap_is_proven(&self) -> bool {
+        self.exit.is_some()
     }
 
     #[must_use]
@@ -303,46 +391,59 @@ pub(crate) fn launch<T: AdmissionToken>(
     config: FixedHarnessConfig,
     requested: HarnessBinding,
     current: HarnessBinding,
-) -> Result<FixedHarnessProcess, FixedHarnessProcessError> {
+) -> Result<FixedHarnessProcess, FixedHarnessLaunchFailure> {
     #[cfg(not(target_os = "linux"))]
     {
         drop(token);
         let _ = (config, requested, current);
-        return Err(FixedHarnessProcessError::UnsupportedPlatform);
+        return Err(FixedHarnessLaunchFailure::BeforeSpawn(
+            FixedHarnessProcessError::UnsupportedPlatform,
+        ));
     }
 
     #[cfg(target_os = "linux")]
     {
         if config.identity() != FixedHarnessIdentity::FakeProviderV1 {
             drop(token);
-            return Err(FixedHarnessProcessError::InvalidBinding);
+            return Err(FixedHarnessLaunchFailure::BeforeSpawn(
+                FixedHarnessProcessError::InvalidBinding,
+            ));
         }
-        verify_binding(requested, current)?;
+        verify_binding(requested, current).map_err(FixedHarnessLaunchFailure::BeforeSpawn)?;
         if token.state() == AdmissionTokenState::AlreadyJournaled {
             drop(token);
-            return Err(FixedHarnessProcessError::Replay);
+            return Err(FixedHarnessLaunchFailure::BeforeSpawn(
+                FixedHarnessProcessError::Replay,
+            ));
         }
         drop(token);
 
         let executable = Path::new(FIXED_PROVIDER_EXECUTABLE);
-        let canonical_executable = executable
-            .canonicalize()
-            .map_err(|_| FixedHarnessProcessError::SpawnUnavailable)?;
-        let executable_bytes = fs::read(&canonical_executable)
-            .map_err(|_| FixedHarnessProcessError::SpawnUnavailable)?;
+        let canonical_executable = executable.canonicalize().map_err(|_| {
+            FixedHarnessLaunchFailure::BeforeSpawn(FixedHarnessProcessError::SpawnUnavailable)
+        })?;
+        let executable_bytes = fs::read(&canonical_executable).map_err(|_| {
+            FixedHarnessLaunchFailure::BeforeSpawn(FixedHarnessProcessError::SpawnUnavailable)
+        })?;
         let executable_digest = Sha256Digest::hash(executable_bytes);
-        let executable_metadata = fs::metadata(&canonical_executable)
-            .map_err(|_| FixedHarnessProcessError::SpawnUnavailable)?;
+        let executable_metadata = fs::metadata(&canonical_executable).map_err(|_| {
+            FixedHarnessLaunchFailure::BeforeSpawn(FixedHarnessProcessError::SpawnUnavailable)
+        })?;
 
         // Spawn the canonicalized operator-owned binary to close the final
         // component replacement window before child code runs.
         // Acquire a pidfd before any fallible post-spawn observation. A
         // qualification failure therefore never needs a raw-PID kill.
-        process_supervisor::ensure_pidfd_available().map_err(map_supervisor_error)?;
+        process_supervisor::ensure_pidfd_available()
+            .map_err(map_supervisor_error)
+            .map_err(FixedHarnessLaunchFailure::BeforeSpawn)?;
         #[cfg(test)]
         crate::automation::store::test_pause_before_process_spawn();
-        crate::automation::store::check_request_deadline_before_effect()
-            .map_err(|_| FixedHarnessProcessError::RequestDeadlineExceeded)?;
+        crate::automation::store::check_request_deadline_before_effect().map_err(|_| {
+            FixedHarnessLaunchFailure::BeforeSpawn(
+                FixedHarnessProcessError::RequestDeadlineExceeded,
+            )
+        })?;
         let mut child = Command::new(&canonical_executable)
             .arg(FIXED_PROVIDER_ARGUMENT)
             .env_clear()
@@ -351,23 +452,21 @@ pub(crate) fn launch<T: AdmissionToken>(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| FixedHarnessProcessError::SpawnUnavailable)?;
+            .map_err(|_| {
+                FixedHarnessLaunchFailure::BeforeSpawn(FixedHarnessProcessError::SpawnUnavailable)
+            })?;
 
         let pid = u64::from(child.id());
         let child_pidfd = match process_supervisor::open_unbound_pidfd(pid) {
             Ok(pidfd) => pidfd,
             Err(error) => {
-                // The pidfd is the normal and only authority-bearing control
-                // handle.  If the kernel refuses to create it immediately
-                // after spawn, however, dropping `Child` would orphan a live
-                // process.  This is an emergency pre-attestation cleanup
-                // path: the handle is still the just-returned `Child`, no
-                // birth evidence has been accepted, and the operation fails
-                // closed after best-effort kill+reap.  Once a pidfd exists,
-                // every subsequent signal uses that pidfd and never falls
-                // back to a raw PID.
-                return Err(cleanup_unbound_child(
-                    &mut child,
+                return Err(resolve_spawn_failure(
+                    UnresolvedFixedHarnessSpawn {
+                        child,
+                        config,
+                        evidence: None,
+                        unbound_pidfd: None,
+                    },
                     map_supervisor_error(error),
                 ));
             }
@@ -381,49 +480,79 @@ pub(crate) fn launch<T: AdmissionToken>(
         ) {
             Ok(evidence) => evidence,
             Err(error) => {
-                let cleanup = child_pidfd.terminate_unverified();
-                return Err(if cleanup.is_ok() {
-                    reap_proven_exited_child(&mut child, error)
-                } else {
-                    cleanup_unbound_child(
-                        &mut child,
-                        FixedHarnessProcessError::TerminationUnavailable,
-                    )
-                });
+                return Err(resolve_spawn_failure(
+                    UnresolvedFixedHarnessSpawn {
+                        child,
+                        config,
+                        evidence: None,
+                        unbound_pidfd: Some(child_pidfd),
+                    },
+                    error,
+                ));
             }
         };
 
-        let terminator = match (|| {
-            let boot_identity = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                .map_err(|_| FixedHarnessProcessError::ObservationUnavailable)?;
-            let birth = process_supervisor::ProcessBirthEvidence::new(
-                evidence.pid,
-                format!("boot:{}", boot_identity.trim()),
-                evidence.start_ticks,
-                evidence.executable_digest,
-                evidence.executable_device,
-                evidence.executable_inode,
-                evidence.cgroup_digest,
-            )
-            .map_err(map_supervisor_error)?;
-            match child_pidfd.bind(birth).map_err(map_supervisor_error)? {
-                ProcessInspection::Live(inspector) => Ok(
-                    process_supervisor::ProcessTerminator::from_inspector(inspector),
-                ),
-                ProcessInspection::Absent(_) => {
-                    Err(FixedHarnessProcessError::ObservationUnavailable)
-                }
-            }
-        })() {
-            Ok(terminator) => terminator,
-            Err(error) => {
-                return Err(
-                    if error == FixedHarnessProcessError::TerminationUnavailable {
-                        cleanup_unbound_child(&mut child, error)
-                    } else {
-                        reap_proven_exited_child(&mut child, error)
+        let boot_identity = match fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            Ok(boot_identity) => boot_identity,
+            Err(_) => {
+                return Err(resolve_spawn_failure(
+                    UnresolvedFixedHarnessSpawn {
+                        child,
+                        config,
+                        evidence: Some(evidence),
+                        unbound_pidfd: Some(child_pidfd),
                     },
-                );
+                    FixedHarnessProcessError::ObservationUnavailable,
+                ));
+            }
+        };
+        let birth = match process_supervisor::ProcessBirthEvidence::new(
+            evidence.pid,
+            format!("boot:{}", boot_identity.trim()),
+            evidence.start_ticks,
+            evidence.executable_digest,
+            evidence.executable_device,
+            evidence.executable_inode,
+            evidence.cgroup_digest,
+        ) {
+            Ok(birth) => birth,
+            Err(error) => {
+                return Err(resolve_spawn_failure(
+                    UnresolvedFixedHarnessSpawn {
+                        child,
+                        config,
+                        evidence: Some(evidence),
+                        unbound_pidfd: Some(child_pidfd),
+                    },
+                    map_supervisor_error(error),
+                ));
+            }
+        };
+        let terminator = match child_pidfd.bind_retaining_on_failure(birth) {
+            Ok(ProcessInspection::Live(inspector)) => {
+                process_supervisor::ProcessTerminator::from_inspector(inspector)
+            }
+            Ok(ProcessInspection::Absent(_)) => {
+                return Err(resolve_spawn_failure(
+                    UnresolvedFixedHarnessSpawn {
+                        child,
+                        config,
+                        evidence: Some(evidence),
+                        unbound_pidfd: None,
+                    },
+                    FixedHarnessProcessError::ObservationUnavailable,
+                ));
+            }
+            Err(failure) => {
+                return Err(resolve_spawn_failure(
+                    UnresolvedFixedHarnessSpawn {
+                        child,
+                        config,
+                        evidence: Some(evidence),
+                        unbound_pidfd: Some(failure.custody),
+                    },
+                    map_supervisor_error(failure.error),
+                ));
             }
         };
 
@@ -439,31 +568,17 @@ pub(crate) fn launch<T: AdmissionToken>(
 }
 
 #[cfg(target_os = "linux")]
-fn reap_proven_exited_child(
-    child: &mut std::process::Child,
-    original: FixedHarnessProcessError,
-) -> FixedHarnessProcessError {
-    bounded_reap(child).map_or(FixedHarnessProcessError::ObservationUnavailable, |()| {
-        original
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn cleanup_unbound_child(
-    child: &mut std::process::Child,
-    original: FixedHarnessProcessError,
-) -> FixedHarnessProcessError {
-    match child.try_wait() {
-        Ok(Some(_)) => original,
-        Ok(None) => {
-            if child.kill().is_err() {
-                return FixedHarnessProcessError::TerminationUnavailable;
-            }
-            bounded_reap(child).map_or(FixedHarnessProcessError::TerminationUnavailable, |()| {
-                original
-            })
-        }
-        Err(_) => FixedHarnessProcessError::ObservationUnavailable,
+fn resolve_spawn_failure(
+    mut custody: UnresolvedFixedHarnessSpawn,
+    primary: FixedHarnessProcessError,
+) -> FixedHarnessLaunchFailure {
+    match custody.cancel_and_reap() {
+        Ok(()) => FixedHarnessLaunchFailure::AfterSpawnReaped(primary),
+        Err(cleanup) => FixedHarnessLaunchFailure::AfterSpawnUnresolved {
+            custody: Box::new(custody),
+            primary,
+            cleanup,
+        },
     }
 }
 
@@ -703,15 +818,17 @@ mod tests {
     fn qualification_path_is_single_start_redacted_and_cancel_idempotent() {
         let current = binding(3, 1, 2);
 
-        assert_eq!(
+        assert!(matches!(
             launch(
                 Token(AdmissionTokenState::AlreadyJournaled),
                 FixedHarnessConfig::fake_provider_v1(),
                 current,
                 current,
             ),
-            Err(FixedHarnessProcessError::Replay)
-        );
+            Err(FixedHarnessLaunchFailure::BeforeSpawn(
+                FixedHarnessProcessError::Replay
+            ))
+        ));
 
         let mut process = launch_prepared(current);
         let evidence = process.evidence();
@@ -867,15 +984,20 @@ mod tests {
             .unwrap_or_else(|error| panic!("clear execution socket close-on-exec: {error}"));
 
         let current = binding(3, 1, 2);
-        assert_eq!(
+        assert!(matches!(
             launch(
                 Token(AdmissionTokenState::Prepared),
                 FixedHarnessConfig::fake_provider_v1(),
                 current,
                 current,
             ),
-            Err(FixedHarnessProcessError::ObservationUnavailable)
-        );
+            Err(FixedHarnessLaunchFailure::AfterSpawnReaped(
+                FixedHarnessProcessError::ObservationUnavailable
+            )) | Err(FixedHarnessLaunchFailure::AfterSpawnUnresolved {
+                primary: FixedHarnessProcessError::ObservationUnavailable,
+                ..
+            })
+        ));
 
         assert!(credential_path.exists());
         assert!(socket_path.exists());
@@ -885,15 +1007,17 @@ mod tests {
     #[test]
     fn replay_never_spawns_and_binding_mismatches_fail_closed() {
         let current = binding(3, 1, 2);
-        assert_eq!(
+        assert!(matches!(
             launch(
                 Token(AdmissionTokenState::AlreadyJournaled),
                 FixedHarnessConfig::fake_provider_v1(),
                 current,
                 current,
             ),
-            Err(FixedHarnessProcessError::Replay)
-        );
+            Err(FixedHarnessLaunchFailure::BeforeSpawn(
+                FixedHarnessProcessError::Replay
+            ))
+        ));
 
         for (requested, expected) in [
             (binding(2, 1, 2), FixedHarnessProcessError::StaleGeneration),
@@ -903,15 +1027,15 @@ mod tests {
                 FixedHarnessProcessError::RequestBindingMismatch,
             ),
         ] {
-            assert_eq!(
+            assert!(matches!(
                 launch(
                     Token(AdmissionTokenState::Prepared),
                     FixedHarnessConfig::fake_provider_v1(),
                     requested,
                     current,
                 ),
-                Err(expected)
-            );
+                Err(FixedHarnessLaunchFailure::BeforeSpawn(error)) if error == expected
+            ));
         }
     }
 
@@ -938,23 +1062,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn unbound_child_cleanup_is_bounded_and_reaps_the_child() {
-        let mut child = std::process::Command::new("/bin/sleep")
+    fn unresolved_post_spawn_custody_proves_reap_before_release() {
+        let child = std::process::Command::new("/bin/sleep")
             .arg("30")
             .spawn()
-            .unwrap_or_else(|error| panic!("spawn cleanup fixture: {error}"));
-        let started = std::time::Instant::now();
-        assert_eq!(
-            cleanup_unbound_child(&mut child, FixedHarnessProcessError::ObservationUnavailable,),
-            FixedHarnessProcessError::ObservationUnavailable
-        );
-        assert!(started.elapsed() < std::time::Duration::from_millis(250));
-        assert!(
-            child
-                .try_wait()
-                .unwrap_or_else(|error| panic!("observe cleanup fixture: {error}"))
-                .is_some()
-        );
+            .unwrap_or_else(|error| panic!("spawn custody fixture: {error}"));
+        let mut custody = UnresolvedFixedHarnessSpawn {
+            child,
+            config: FixedHarnessConfig::fake_provider_v1(),
+            evidence: None,
+            unbound_pidfd: None,
+        };
+        assert_eq!(custody.cancel_and_reap(), Ok(()));
+        assert!(matches!(custody.child.try_wait(), Ok(Some(_))));
     }
 
     #[cfg(target_os = "linux")]
@@ -992,7 +1112,9 @@ mod tests {
                 current,
                 current,
             ),
-            Err(FixedHarnessProcessError::UnsupportedPlatform)
+            Err(FixedHarnessLaunchFailure::BeforeSpawn(
+                FixedHarnessProcessError::UnsupportedPlatform
+            ))
         ));
     }
 }

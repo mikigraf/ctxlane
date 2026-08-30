@@ -21,7 +21,7 @@ use crate::{
         AppPaths, MetadataStore, ProfileAutomationDeferredFenceGuard,
         ProfileAutomationFenceBusyGuard, ProfileAutomationFenceGuard,
         ProfileAutomationFencePreparation, ProfileAutomationFenceUpgrade, ProfileFenceRefusal,
-        ensure_secure_directory, prepare_profile_automation_fence,
+        ensure_secure_directory, prepare_profile_automation_fence_with_effect_gate,
         recover_profile_automation_fences, validate_profile_automation_fence_profile,
     },
     model::{InstallationUid, ProfileId},
@@ -567,13 +567,13 @@ impl ReadyStore {
                 fence_store_error(error)
             })?
         } else {
-            super::request_deadline::check_external_effect()?;
-            match prepare_profile_automation_fence(
+            match prepare_profile_automation_fence_with_effect_gate(
                 &metadata,
                 &self.core.installation_uid,
                 &profile_id,
                 request.provider,
                 &request.profile_uid,
+                || super::request_deadline::check_external_effect().is_ok(),
             )
             .map_err(fence_store_error)?
             {
@@ -612,6 +612,9 @@ impl ReadyStore {
                     self.core
                         .retain_fence_failure(request.profile_uid.clone(), failure);
                     return Err(StoreError::UnsafeStorage);
+                }
+                ProfileAutomationFencePreparation::EffectRefused => {
+                    return Err(StoreError::RequestDeadlineExceeded);
                 }
             }
         };

@@ -20,6 +20,7 @@ pub(crate) trait AutomationActivationResolver: Send + Sync {
         request: &IdentityLeaseRequest,
         verified: &VerifiedWorkOrder,
         now: &ClockSample,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
     ) -> Result<ResolvedActivation, RefusalCode>;
 }
 
@@ -77,6 +78,7 @@ impl AutomationActivationResolver for ProviderReadinessActivationResolver {
         request: &IdentityLeaseRequest,
         verified: &VerifiedWorkOrder,
         now: &ClockSample,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
     ) -> Result<ResolvedActivation, RefusalCode> {
         let profile_id = request
             .profile_ref
@@ -113,7 +115,8 @@ impl AutomationActivationResolver for ProviderReadinessActivationResolver {
                 now: now.wall(),
                 deadline: crate::automation::profile_readiness::ProbeDeadline::after(
                     std::time::Duration::from_secs(5),
-                ),
+                )
+                .capped_by(request_deadline),
             },
         )
         .map_err(|_| RefusalCode::ProfileNotReady)?;

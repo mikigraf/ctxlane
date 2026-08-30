@@ -241,6 +241,41 @@ fn happy_starting_is_exact_revision_without_audit_or_lease_mutation() {
     )
     .unwrap_or_else(|_| panic!("birth evidence"));
 
+    store
+        .test_connection_mut()
+        .execute_batch(
+            "DROP TRIGGER lease_process_revisions_immutable_update;
+             UPDATE lease_process_revisions SET session_action = 'DELETE'
+             WHERE row_version = 1;
+             CREATE TRIGGER lease_process_revisions_immutable_update
+             BEFORE UPDATE ON lease_process_revisions
+             BEGIN
+                 SELECT RAISE(ABORT, 'lease_process_revisions cannot be updated');
+             END;",
+        )
+        .unwrap_or_else(|_| panic!("tamper launch-intent revision"));
+    assert!(matches!(
+        store.read_back_exact_starting(&token, &evidence),
+        Err(StoreError::IntegrityCheckFailed)
+    ));
+    store
+        .test_connection_mut()
+        .execute_batch(
+            "DROP TRIGGER lease_process_revisions_immutable_update;
+             UPDATE lease_process_revisions SET session_action = 'CREATE'
+             WHERE row_version = 1;
+             CREATE TRIGGER lease_process_revisions_immutable_update
+             BEFORE UPDATE ON lease_process_revisions
+             BEGIN
+                 SELECT RAISE(ABORT, 'lease_process_revisions cannot be updated');
+             END;",
+        )
+        .unwrap_or_else(|_| panic!("restore launch-intent revision"));
+    assert!(matches!(
+        store.read_back_exact_starting(&token, &evidence),
+        Ok(None)
+    ));
+
     let result = store
         .record_starting(&mut token, &evidence)
         .unwrap_or_else(|error| panic!("record_starting: {error:?}"));
@@ -254,6 +289,31 @@ fn happy_starting_is_exact_revision_without_audit_or_lease_mutation() {
         result.service_generation(),
         store.service_clock_generation()
     );
+    assert!(matches!(
+        store.read_back_exact_starting(&token, &evidence),
+        Ok(Some(ref read_back)) if read_back.process_row_version() == 2
+    ));
+
+    let mismatched_evidence = ProcessBirthEvidence::new(
+        4321_u64,
+        &ServiceStartEvidence::test_fixture(),
+        5678_u64,
+        Sha256Digest::from_str(
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap_or_else(|_| panic!("exec digest")),
+        0_u64,
+        999_u64,
+        Sha256Digest::from_str(
+            "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        .unwrap_or_else(|_| panic!("cgroup digest")),
+    )
+    .unwrap_or_else(|_| panic!("mismatched birth evidence"));
+    assert!(matches!(
+        store.read_back_exact_starting(&token, &mismatched_evidence),
+        Err(StoreError::ConcurrentMutation)
+    ));
 
     assert!(!token.is_available());
 

@@ -21,6 +21,22 @@ use crate::model::{CodexWifConfig, CodexWifTrustConfig};
 
 use super::*;
 
+#[test]
+fn enclosing_request_deadline_caps_probe_deadline() {
+    let request = ProbeDeadline::at(Instant::now() + Duration::from_millis(25));
+    let ordinary = ProbeDeadline::after(Duration::from_secs(5));
+    let capped = ordinary.capped_by(Some(request));
+
+    assert_eq!(capped.instant(), request.instant());
+    assert!(capped.remaining() <= Duration::from_millis(25));
+}
+
+#[test]
+fn absent_request_deadline_preserves_ordinary_probe_bound() {
+    let ordinary = ProbeDeadline::after(Duration::from_secs(1));
+    assert_eq!(ordinary.capped_by(None).instant(), ordinary.instant());
+}
+
 fn id<T: std::str::FromStr>(value: &str) -> T
 where
     T::Err: std::fmt::Debug,
@@ -248,6 +264,83 @@ fn expired_queued_probe_is_discarded_before_adapter_invocation() {
     let job = test_probe_job(Arc::new(CountingAdapter(Arc::clone(&calls))), &query);
     run_probe_job(job);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn expiry_at_queue_admission_gate_releases_reservation_without_invoking_adapter() {
+    struct CountingAdapter(Arc<AtomicUsize>);
+    impl ProviderReadinessAdapter for CountingAdapter {
+        fn probe(
+            &self,
+            _query: &ProviderReadinessQuery<'_>,
+        ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ReadinessRefusal::InvalidMetadata)
+        }
+    }
+
+    let pool = ProbePool::create(None).unwrap_or_else(|_| panic!("create pool"));
+    let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let profile_ref: ProfileRef = id("codex:automation");
+    let environment: EnvironmentName = id("production");
+    let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
+    let query = ProviderReadinessQuery {
+        deadline: ProbeDeadline::after(Duration::from_millis(2)),
+        ..adapter_query(&profile_uid, &profile_ref, &environment, &now)
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    assert_eq!(
+        pool.probe_with_admission_gate(
+            Arc::new(CountingAdapter(Arc::clone(&calls))),
+            &query,
+            || while !query.deadline.expired() {
+                std::hint::spin_loop();
+            },
+        ),
+        Err(ReadinessRefusal::ProbeTimedOut)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pool.work_snapshot().queued, 0);
+    assert_eq!(
+        pool.shutdown(Duration::from_millis(100)),
+        ProbeShutdown::Complete
+    );
+}
+
+#[test]
+fn expiry_at_worker_invocation_gate_runs_no_adapter_effect() {
+    struct CountingAdapter(Arc<AtomicUsize>);
+    impl ProviderReadinessAdapter for CountingAdapter {
+        fn probe(
+            &self,
+            _query: &ProviderReadinessQuery<'_>,
+        ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ReadinessRefusal::InvalidMetadata)
+        }
+    }
+
+    let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let profile_ref: ProfileRef = id("codex:automation");
+    let environment: EnvironmentName = id("production");
+    let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
+    let query = ProviderReadinessQuery {
+        deadline: ProbeDeadline::after(Duration::from_millis(2)),
+        ..adapter_query(&profile_uid, &profile_ref, &environment, &now)
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (job, response) =
+        test_probe_job_with_response(Arc::new(CountingAdapter(Arc::clone(&calls))), &query);
+    run_probe_job_with_gate(job, || {
+        while !query.deadline.expired() {
+            std::hint::spin_loop();
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        response.recv_timeout(Duration::from_millis(20)),
+        Ok(Err(ReadinessRefusal::ProbeTimedOut))
+    );
 }
 
 #[test]

@@ -221,6 +221,12 @@ pub(crate) struct UnboundProcessPidfd {
     pidfd: std::os::fd::OwnedFd,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct UnboundBindFailure {
+    pub(crate) error: ProcessSupervisorError,
+    pub(crate) custody: UnboundProcessPidfd,
+}
+
 impl fmt::Debug for ProcessTerminator {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("ProcessTerminator(<sealed pidfd>)")
@@ -300,29 +306,41 @@ pub(crate) fn ensure_pidfd_available() -> Result<(), ProcessSupervisorError> {
 
 #[cfg(target_os = "linux")]
 impl UnboundProcessPidfd {
+    pub(crate) fn bind_retaining_on_failure(
+        self,
+        birth: ProcessBirthEvidence,
+    ) -> Result<ProcessInspection, UnboundBindFailure> {
+        let cleanup_pidfd = match self.pidfd.try_clone() {
+            Ok(pidfd) => pidfd,
+            Err(_) => {
+                return Err(UnboundBindFailure {
+                    error: ProcessSupervisorError::ObservationUnavailable,
+                    custody: self,
+                });
+            }
+        };
+        match bind_pidfd(birth, self.pidfd) {
+            Ok(inspection) => Ok(inspection),
+            Err(error) => Err(UnboundBindFailure {
+                error,
+                custody: UnboundProcessPidfd {
+                    pidfd: cleanup_pidfd,
+                },
+            }),
+        }
+    }
+
     /// Bind the handle to complete birth evidence before retaining it.
     pub(crate) fn bind(
         self,
         birth: ProcessBirthEvidence,
     ) -> Result<ProcessInspection, ProcessSupervisorError> {
-        let cleanup_pidfd = match self.pidfd.try_clone() {
-            Ok(pidfd) => pidfd,
-            Err(_) => {
-                return match self.terminate_unverified() {
-                    Ok(()) => Err(ProcessSupervisorError::ObservationUnavailable),
-                    Err(_) => Err(ProcessSupervisorError::TerminationUnavailable),
-                };
-            }
-        };
-        match bind_pidfd(birth, self.pidfd) {
+        match self.bind_retaining_on_failure(birth) {
             Ok(inspection) => Ok(inspection),
-            Err(error) => {
-                let cleanup = UnboundProcessPidfd {
-                    pidfd: cleanup_pidfd,
-                }
-                .terminate_unverified();
+            Err(failure) => {
+                let cleanup = failure.custody.terminate_unverified();
                 if cleanup.is_ok() {
-                    Err(error)
+                    Err(failure.error)
                 } else {
                     Err(ProcessSupervisorError::TerminationUnavailable)
                 }

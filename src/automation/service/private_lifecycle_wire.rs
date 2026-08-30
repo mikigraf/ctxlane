@@ -24,6 +24,7 @@ impl AutomationService {
         &mut self,
         message: &AuthenticatedMessage<'_>,
         now: &ClockSample,
+        request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
     ) -> Result<Vec<u8>, ServiceError> {
         let request = match decode_authenticated_request(message, &self.authority) {
             Ok(request) => request,
@@ -140,12 +141,18 @@ impl AutomationService {
                     Err(error) => return private_service_error(&request, error.into()),
                 };
                 let Some(resolver) = self.activation_resolver.as_ref() else {
-                    return private_lifecycle_error(&request, StoreError::RecoveryRequired);
+                    return private_service_error(
+                        &request,
+                        ServiceError::LifecycleMutationUnavailable,
+                    );
                 };
-                let activation = match resolver.resolve(&stored_request, &verified, now) {
-                    Ok(activation) => activation,
-                    Err(_) => return private_service_error(&request, ServiceError::InvalidRequest),
-                };
+                let activation =
+                    match resolver.resolve(&stored_request, &verified, now, request_deadline) {
+                        Ok(activation) => activation,
+                        Err(_) => {
+                            return private_service_error(&request, ServiceError::InvalidRequest);
+                        }
+                    };
                 if !activation.policy.matches_request_binding(
                     &stored_request,
                     message.subject(),
@@ -275,4 +282,49 @@ fn private_response(
         .validate_for(request)
         .map_err(|_| ServiceError::StoreFailed)?;
     serde_json::to_vec(&response).map_err(|_| ServiceError::StoreFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::{
+        contracts::RequestedTtlSeconds,
+        private_lifecycle::{PrivateLifecycleResult, PrivateLifecycleSchema},
+    };
+
+    fn renew_request() -> PrivateLifecycleRequest {
+        PrivateLifecycleRequest {
+            schema: PrivateLifecycleSchema,
+            operation: PrivateLifecycleOperation::Renew,
+            client_request_id: "private-renew-service-boundary"
+                .parse()
+                .unwrap_or_else(|error| panic!("request id: {error}")),
+            lease: serde_json::from_str(include_str!(
+                "../../../schemas/examples/identity-lease-active.v1.json"
+            ))
+            .unwrap_or_else(|error| panic!("active lease: {error}")),
+            requested_ttl_seconds: Some(
+                RequestedTtlSeconds::from_seconds(300)
+                    .unwrap_or_else(|error| panic!("ttl: {error}")),
+            ),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn no_resolver_refusal_is_local_but_genuine_recovery_debt_is_fatal() {
+        let request = renew_request();
+        let local = private_service_error(&request, ServiceError::LifecycleMutationUnavailable)
+            .unwrap_or_else(|error| panic!("local refusal projection: {error:?}"));
+        let response: PrivateLifecycleResponse = serde_json::from_slice(&local)
+            .unwrap_or_else(|error| panic!("private response: {error}"));
+        assert!(matches!(
+            response.result,
+            PrivateLifecycleResult::Error { .. }
+        ));
+        assert!(matches!(
+            private_lifecycle_error(&request, StoreError::RecoveryRequired),
+            Err(ServiceError::Store(StoreError::RecoveryRequired))
+        ));
+    }
 }

@@ -26,7 +26,9 @@ pub(crate) use alias::{
 use locks::{FenceLockAcquisition, FenceLocks, RetainedProfileAliases, try_acquire_fence_locks};
 use marker::{FenceBinding, sync_marker_parent, unlink_exact_marker, validate_marker};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use marker::{NewMarkerFailure, create_new_marker, marker_presence};
+use marker::{
+    NewMarkerFailure, create_new_marker, create_new_marker_with_effect_gate, marker_presence,
+};
 pub(crate) use recovery::recover_profile_automation_fences;
 pub(crate) use resource::{
     ProfileAutomationResourceAcquisition, ProfileAutomationResourceGuard,
@@ -48,6 +50,9 @@ pub(crate) enum ProfileAutomationFencePreparation {
     Busy,
     CleanupBusy(ProfileAutomationFenceBusyGuard),
     CleanupDeferred(ProfileAutomationFenceFailure),
+    /// The caller's external-effect authority closed at the exact marker
+    /// creation barrier. No marker was created and no guard must be retained.
+    EffectRefused,
 }
 
 #[allow(dead_code)]
@@ -388,6 +393,7 @@ fn deferred_failure(
 /// Resolve an exact current profile under its immutable lifecycle lock and,
 /// only when it matches, publish the durable marker before returning a shared
 /// lifecycle guard. A terminal identity refusal creates no marker.
+#[allow(dead_code)] // Standalone callers use the always-open compatibility wrapper.
 pub(crate) fn prepare_profile_automation_fence(
     store: &MetadataStore,
     installation_uid: &InstallationUid,
@@ -395,9 +401,34 @@ pub(crate) fn prepare_profile_automation_fence(
     provider: Provider,
     profile_uid: &ProfileUid,
 ) -> Result<ProfileAutomationFencePreparation> {
+    prepare_profile_automation_fence_with_effect_gate(
+        store,
+        installation_uid,
+        profile_ref,
+        provider,
+        profile_uid,
+        || true,
+    )
+}
+
+pub(crate) fn prepare_profile_automation_fence_with_effect_gate(
+    store: &MetadataStore,
+    installation_uid: &InstallationUid,
+    profile_ref: &ProfileId,
+    provider: Provider,
+    profile_uid: &ProfileUid,
+    effect_gate: impl FnOnce() -> bool,
+) -> Result<ProfileAutomationFencePreparation> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (store, installation_uid, profile_ref, provider, profile_uid);
+        let _ = (
+            store,
+            installation_uid,
+            profile_ref,
+            provider,
+            profile_uid,
+            effect_gate,
+        );
         Err(unsupported())
     }
 
@@ -436,16 +467,24 @@ pub(crate) fn prepare_profile_automation_fence(
         }
 
         let marker_path = paths.profile_automation_fence(profile_uid);
-        let opened =
-            match create_new_marker(&marker_path, installation_uid, profile_ref, profile_uid) {
-                Ok(opened) => opened,
-                Err(NewMarkerFailure::Outer(error)) => return Err(error),
-                Err(NewMarkerFailure::CleanupDeferred(error)) => {
-                    return Ok(ProfileAutomationFencePreparation::CleanupDeferred(
-                        deferred_failure(error, legacy_aliases, Some(lifecycle), None),
-                    ));
-                }
-            };
+        let opened = match create_new_marker_with_effect_gate(
+            &marker_path,
+            installation_uid,
+            profile_ref,
+            profile_uid,
+            effect_gate,
+        ) {
+            Ok(opened) => opened,
+            Err(NewMarkerFailure::Outer(error)) => return Err(error),
+            Err(NewMarkerFailure::EffectRefused) => {
+                return Ok(ProfileAutomationFencePreparation::EffectRefused);
+            }
+            Err(NewMarkerFailure::CleanupDeferred(error)) => {
+                return Ok(ProfileAutomationFencePreparation::CleanupDeferred(
+                    deferred_failure(error, legacy_aliases, Some(lifecycle), None),
+                ));
+            }
+        };
         let binding = FenceBinding {
             installation_uid: installation_uid.clone(),
             profile_ref: profile_ref.clone(),
@@ -566,6 +605,9 @@ pub(crate) fn prepare_profile_automation_recovery_fence(
             match create_new_marker(&marker_path, installation_uid, profile_ref, profile_uid) {
                 Ok(opened) => opened,
                 Err(NewMarkerFailure::Outer(error)) => return Err(error),
+                Err(NewMarkerFailure::EffectRefused) => {
+                    return Err(Error::ConfigBusy);
+                }
                 Err(NewMarkerFailure::CleanupDeferred(error)) => {
                     return Ok(ProfileAutomationRecoveryFencePreparation::CleanupDeferred(
                         deferred_failure(error, legacy_aliases, Some(lifecycle), None),

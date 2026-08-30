@@ -18,7 +18,7 @@ use crate::automation::{
         ClientRequestId, LeaseId, LeaseStatus,
     },
     lease::ClockSample,
-    service::{AutomationService, ServiceError},
+    service::{AutomationService, FinalizationFailures, ServiceError},
 };
 
 // Every frame on this channel is matched by byte-for-byte string equality,
@@ -196,6 +196,7 @@ pub(super) fn wire_from_authenticated_message(
     message: &AuthenticatedMessage<'_>,
     payload: &[u8],
     now: &ClockSample,
+    request_deadline: crate::automation::profile_readiness::ProbeDeadline,
 ) -> Result<Vec<u8>, ServiceError> {
     crate::automation::json::validate_unique_document(payload)
         .map_err(|_| ServiceError::InvalidPayload)?;
@@ -203,7 +204,7 @@ pub(super) fn wire_from_authenticated_message(
         serde_json::from_slice(payload).map_err(|_| ServiceError::InvalidPayload)?;
     let client_request_id = request.correlation_id()?;
 
-    match start_for_service(service, message, &request, now)? {
+    match start_for_service(service, message, &request, now, Some(request_deadline))? {
         ExecutionStartOutcome::Refused(code) => {
             let error = AutomationError {
                 schema: AutomationErrorSchema,
@@ -247,13 +248,37 @@ enum ExecutionStartOutcome {
     Started { already_journaled: bool },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExpiredStartedCleanupDecision {
+    Finished,
+    RecoverySealed(crate::automation::store::StoreError),
+    RetainUnresolved(crate::automation::store::StoreError),
+}
+
+fn expired_started_cleanup_decision(
+    outcome: crate::automation::store::FixedHarnessFinalization,
+) -> ExpiredStartedCleanupDecision {
+    match outcome {
+        crate::automation::store::FixedHarnessFinalization::Finished => {
+            ExpiredStartedCleanupDecision::Finished
+        }
+        crate::automation::store::FixedHarnessFinalization::RecoverySealed(error) => {
+            ExpiredStartedCleanupDecision::RecoverySealed(error)
+        }
+        crate::automation::store::FixedHarnessFinalization::RetryUnresolved(error) => {
+            ExpiredStartedCleanupDecision::RetainUnresolved(error)
+        }
+    }
+}
+
 fn start_for_service(
     service: &mut AutomationService,
     message: &AuthenticatedMessage<'_>,
     request: &ExecutionAdmissionRequest,
     now: &ClockSample,
+    request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
 ) -> Result<ExecutionStartOutcome, ServiceError> {
-    let refusal = refusal_for_service(service, message, request, now)?;
+    let refusal = refusal_for_service(service, message, request, now, request_deadline)?;
     if refusal != AutomationErrorCode::HarnessUntrusted {
         return Ok(ExecutionStartOutcome::Refused(refusal));
     }
@@ -280,7 +305,7 @@ fn start_for_service(
         ));
     };
     let activation = resolver
-        .resolve(&stored_request, &verified, now)
+        .resolve(&stored_request, &verified, now, request_deadline)
         .map_err(|_| ServiceError::InvalidRequest)?;
     if !activation.policy.matches_request_binding(
         &stored_request,
@@ -321,21 +346,57 @@ fn start_for_service(
     match admission {
         crate::automation::store::FixedHarnessAdmission::Started(mut held) => {
             if let Err(expired) = crate::automation::store::check_request_deadline_before_effect() {
-                let cleanup = crate::automation::store::compensate_expired_request(|| {
-                    service.store.finish_fixed_harness(&mut held, now)
+                let outcome = crate::automation::store::compensate_expired_request(|| {
+                    service.store.finalize_fixed_harness(&mut held, now)
                 });
-                return match cleanup {
-                    Ok(()) => Err(ServiceError::Store(expired)),
-                    Err(error) => Err(ServiceError::Store(error)),
+                return match expired_started_cleanup_decision(outcome) {
+                    ExpiredStartedCleanupDecision::Finished => Err(ServiceError::Store(expired)),
+                    ExpiredStartedCleanupDecision::RecoverySealed(error) => {
+                        let mut failures = FinalizationFailures::default();
+                        failures.push(ServiceError::Store(error));
+                        Err(ServiceError::with_finalization_failures(
+                            ServiceError::Store(expired),
+                            failures,
+                        ))
+                    }
+                    ExpiredStartedCleanupDecision::RetainUnresolved(error) => {
+                        held.push_cleanup_cause(expired);
+                        if service.retain_fixed_harness_custody(
+                            request.lease_id.clone(),
+                            *held,
+                            Some(error),
+                        ) {
+                            let mut failures = FinalizationFailures::default();
+                            failures.push(ServiceError::Store(error));
+                            Err(ServiceError::with_finalization_failures(
+                                ServiceError::Store(expired),
+                                failures,
+                            ))
+                        } else {
+                            Err(ServiceError::StoreFailed)
+                        }
+                    }
                 };
             }
-            debug_assert!(!service.held_fixed_harnesses.contains_key(&request.lease_id));
-            service
-                .held_fixed_harnesses
-                .insert(request.lease_id.clone(), *held);
+            if !service.retain_fixed_harness_custody(request.lease_id.clone(), *held, None) {
+                return Err(ServiceError::StoreFailed);
+            }
             Ok(ExecutionStartOutcome::Started {
                 already_journaled: false,
             })
+        }
+        crate::automation::store::FixedHarnessAdmission::CleanupPending { held, primary } => {
+            let retained = service.retain_fixed_harness_custody(
+                request.lease_id.clone(),
+                *held,
+                Some(primary),
+            );
+            if !retained {
+                return Err(ServiceError::StoreFailed);
+            }
+            Err(crate::automation::service::unresolved_custody_error(
+                primary,
+            ))
         }
         crate::automation::store::FixedHarnessAdmission::AlreadyJournaled => {
             Ok(ExecutionStartOutcome::Started {
@@ -353,6 +414,7 @@ pub(super) fn refusal_for_service(
     message: &AuthenticatedMessage<'_>,
     request: &ExecutionAdmissionRequest,
     now: &ClockSample,
+    request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
 ) -> Result<AutomationErrorCode, ServiceError> {
     if request.service_generation != service.service_clock_generation().get() {
         return Ok(AutomationErrorCode::GenerationMismatch);
@@ -382,7 +444,7 @@ pub(super) fn refusal_for_service(
         return Ok(AutomationErrorCode::IsolationUnproven);
     }
 
-    let readiness = match service.evaluate_profile_readiness(
+    let readiness = match service.evaluate_profile_readiness_with_deadline(
         message.subject(),
         message.host_identity(),
         &inspection.profile_uid,
@@ -392,6 +454,7 @@ pub(super) fn refusal_for_service(
         crate::automation::contracts::ProbeTimeoutMilliseconds::from_value(5_000)
             .map_err(|_| ServiceError::InvalidRequest)?,
         now.wall(),
+        request_deadline,
     ) {
         Ok(readiness) => readiness,
         Err(error) if AutomationService::fatal_channel_error(&error) => return Err(error),

@@ -125,7 +125,9 @@ mod v4_session_integrity_tests;
 pub(crate) use records::BeginAcquireResult;
 // Kept available on unsupported targets so the sealed service seam is source-compatible.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use execution_admission::{FixedHarnessAdmission, HeldFixedHarness};
+pub(crate) use execution_admission::{
+    FixedHarnessAdmission, FixedHarnessFinalization, HeldFixedHarness,
+};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FixedHarnessExecutionStatus {
@@ -205,6 +207,8 @@ pub(crate) enum StoreError {
     SpawnUnavailable,
     #[error("the fixed harness process could not be observed")]
     ObservationUnavailable,
+    #[error("the exact fixed harness process could not be terminated and reaped")]
+    TerminationUnavailable,
     #[error("the automation lease request is invalid")]
     InvalidRequest,
     #[error("the client request ID was already used for different authority")]
@@ -391,7 +395,8 @@ fn automation_error(
         | StoreError::InvalidBootIdentity
         | StoreError::RequestDeadlineExceeded
         | StoreError::SpawnUnavailable
-        | StoreError::ObservationUnavailable => AutomationErrorCode::InternalError,
+        | StoreError::ObservationUnavailable
+        | StoreError::TerminationUnavailable => AutomationErrorCode::InternalError,
     };
     let mut projected = AutomationError {
         schema: AutomationErrorSchema,

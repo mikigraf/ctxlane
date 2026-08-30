@@ -85,6 +85,12 @@ pub(crate) struct ProbeDeadline(Instant);
 
 impl ProbeDeadline {
     #[must_use]
+    #[allow(dead_code)] // Runtime-only absolute request-deadline constructor.
+    pub(crate) const fn at(deadline: Instant) -> Self {
+        Self(deadline)
+    }
+
+    #[must_use]
     pub(crate) fn after(timeout: Duration) -> Self {
         let now = Instant::now();
         Self(now.checked_add(timeout).unwrap_or(now))
@@ -106,6 +112,17 @@ impl ProbeDeadline {
         } else {
             Ok(())
         }
+    }
+
+    #[must_use]
+    pub(crate) fn capped_by(self, enclosing: Option<Self>) -> Self {
+        enclosing.map_or(self, |deadline| Self(self.0.min(deadline.0)))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn instant(self) -> Instant {
+        self.0
     }
 }
 
@@ -317,6 +334,10 @@ fn try_reserve_queued_probe(counters: &ProbeWorkCounters) -> bool {
 }
 
 fn run_probe_job(job: ProbeJob) {
+    run_probe_job_with_gate(job, || {});
+}
+
+fn run_probe_job_with_gate(job: ProbeJob, before_adapter: impl FnOnce()) {
     let ProbeJob {
         adapter,
         query,
@@ -331,6 +352,8 @@ fn run_probe_job(job: ProbeJob) {
     let active = counters.active.fetch_add(1, Ordering::Relaxed) + 1;
     record_peak(&counters.peak_active, active);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        before_adapter();
+        query.deadline.check()?;
         adapter.probe(&query.borrowed())
     }))
     .unwrap_or(Err(ReadinessRefusal::ProbeTimedOut));
@@ -440,6 +463,15 @@ impl ProbePool {
         adapter: Arc<dyn ProviderReadinessAdapter>,
         query: &ProviderReadinessQuery<'_>,
     ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+        self.probe_with_admission_gate(adapter, query, || {})
+    }
+
+    fn probe_with_admission_gate(
+        &self,
+        adapter: Arc<dyn ProviderReadinessAdapter>,
+        query: &ProviderReadinessQuery<'_>,
+        before_send: impl FnOnce(),
+    ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
         query.deadline.check()?;
         let sender = self
             .sender
@@ -451,6 +483,11 @@ impl ProbePool {
             return Err(ReadinessRefusal::ProbeTimedOut);
         }
         let (reply, response) = mpsc::sync_channel(1);
+        before_send();
+        if query.deadline.check().is_err() {
+            self.counters.queued.fetch_sub(1, Ordering::Relaxed);
+            return Err(ReadinessRefusal::ProbeTimedOut);
+        }
         if sender
             .try_send(ProbeJob {
                 adapter,
@@ -552,6 +589,7 @@ pub(crate) fn probe_with_bounded_executor(
     adapter: Arc<dyn ProviderReadinessAdapter>,
     query: &ProviderReadinessQuery<'_>,
 ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
+    query.deadline.check()?;
     bounded_probe_pool()?.probe(adapter, query)
 }
 
@@ -738,6 +776,7 @@ pub(crate) fn evaluate_profile(
 /// This is the only path that may produce a green runtime check; the sealed
 /// evaluator above remains the fail-closed default when no adapter is wired.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // Standalone qualification wrapper; service uses explicit deadline.
 pub(crate) fn evaluate_profile_with_adapter(
     config: &Config,
     authority: &PreparedAuthority,
@@ -750,6 +789,37 @@ pub(crate) fn evaluate_profile_with_adapter(
     probe_timeout: ProbeTimeoutMilliseconds,
     now: &UtcTimestamp,
     adapter: &dyn ProviderReadinessAdapter,
+) -> Result<AutomationReadiness, ReadinessRefusal> {
+    evaluate_profile_with_adapter_and_deadline(
+        config,
+        authority,
+        caller,
+        host,
+        profile_uid,
+        profile_ref,
+        environment,
+        role,
+        probe_timeout,
+        now,
+        adapter,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_profile_with_adapter_and_deadline(
+    config: &Config,
+    authority: &PreparedAuthority,
+    caller: &CallerSubject,
+    host: &HostIdentity,
+    profile_uid: &ProfileUid,
+    profile_ref: &ProfileRef,
+    environment: &EnvironmentName,
+    role: AgentRole,
+    probe_timeout: ProbeTimeoutMilliseconds,
+    now: &UtcTimestamp,
+    adapter: &dyn ProviderReadinessAdapter,
+    request_deadline: Option<ProbeDeadline>,
 ) -> Result<AutomationReadiness, ReadinessRefusal> {
     let (profile, controller_policy) =
         preflight_profile_scope(config, authority, caller, host, profile_uid, profile_ref)?;
@@ -795,7 +865,8 @@ pub(crate) fn evaluate_profile_with_adapter(
         environment,
         role,
         now,
-        deadline: ProbeDeadline::after(Duration::from_millis(u64::from(probe_timeout.get()))),
+        deadline: ProbeDeadline::after(Duration::from_millis(u64::from(probe_timeout.get())))
+            .capped_by(request_deadline),
     })?;
     evaluate_profile_with_evidence(
         config,
@@ -827,9 +898,10 @@ pub(crate) fn evaluate_profile_with_bounded_adapter(
     probe_timeout: ProbeTimeoutMilliseconds,
     now: &UtcTimestamp,
     adapter: Arc<dyn ProviderReadinessAdapter>,
+    request_deadline: Option<ProbeDeadline>,
 ) -> Result<AutomationReadiness, ReadinessRefusal> {
     let bounded = BoundedProviderReadinessAdapter { inner: adapter };
-    evaluate_profile_with_adapter(
+    evaluate_profile_with_adapter_and_deadline(
         config,
         authority,
         caller,
@@ -841,6 +913,7 @@ pub(crate) fn evaluate_profile_with_bounded_adapter(
         probe_timeout,
         now,
         &bounded,
+        request_deadline,
     )
 }
 

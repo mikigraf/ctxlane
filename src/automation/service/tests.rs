@@ -37,6 +37,86 @@ fn finalization_attempts_every_item_and_preserves_each_failure() {
 }
 
 #[test]
+fn holder_finalization_removes_sealed_once_retries_only_unresolved_and_keeps_multiplicity() {
+    use crate::automation::store::{FixedHarnessFinalization, StoreError};
+    use std::collections::{BTreeMap, VecDeque};
+
+    struct SyntheticHolder {
+        attempts: usize,
+        queued_causes: Vec<StoreError>,
+        outcomes: VecDeque<FixedHarnessFinalization>,
+    }
+
+    let mut holders = BTreeMap::from([
+        (
+            "A",
+            SyntheticHolder {
+                attempts: 0,
+                queued_causes: Vec::new(),
+                outcomes: VecDeque::from([
+                    FixedHarnessFinalization::RetryUnresolved(StoreError::ObservationUnavailable),
+                    FixedHarnessFinalization::Finished,
+                ]),
+            },
+        ),
+        (
+            "B",
+            SyntheticHolder {
+                attempts: 0,
+                queued_causes: vec![StoreError::TerminationUnavailable],
+                outcomes: VecDeque::from([FixedHarnessFinalization::RecoverySealed(
+                    StoreError::TerminationUnavailable,
+                )]),
+            },
+        ),
+    ]);
+    let mut attempts = BTreeMap::new();
+    let mut first = super::finalize_keyed_holders(&mut holders, |key, holder| {
+        holder.attempts += 1;
+        attempts.insert(*key, holder.attempts);
+        (
+            std::mem::take(&mut holder.queued_causes),
+            holder.outcomes.pop_front().expect("first-pass outcome"),
+        )
+    });
+    assert!(holders.contains_key("A"));
+    assert!(!holders.contains_key("B"));
+    assert_eq!(attempts, BTreeMap::from([("A", 1), ("B", 1)]));
+
+    let mut second = super::finalize_keyed_holders(&mut holders, |key, holder| {
+        holder.attempts += 1;
+        attempts.insert(*key, holder.attempts);
+        (
+            std::mem::take(&mut holder.queued_causes),
+            holder.outcomes.pop_front().expect("retry outcome"),
+        )
+    });
+    first.append(&mut second);
+    assert!(holders.is_empty());
+    assert_eq!(attempts, BTreeMap::from([("A", 2), ("B", 1)]));
+    assert_eq!(
+        first.causes(),
+        &[
+            super::error::ServiceFailureCause::Store(StoreError::ObservationUnavailable),
+            super::error::ServiceFailureCause::Store(StoreError::TerminationUnavailable),
+            super::error::ServiceFailureCause::Store(StoreError::TerminationUnavailable),
+        ],
+        "equal per-holder failures retain occurrence multiplicity and order"
+    );
+
+    let mut primary = BTreeMap::from([("lease", "original")]);
+    let mut collisions = Vec::new();
+    assert!(!super::retain_or_collide(
+        &mut primary,
+        &mut collisions,
+        "lease",
+        "incoming-custody",
+    ));
+    assert_eq!(primary.get("lease"), Some(&"original"));
+    assert_eq!(collisions, vec!["incoming-custody"]);
+}
+
+#[test]
 fn parse_request_rejects_malformed_and_unknown_fields() {
     assert_eq!(
         parse_request(b"{ invalid json"),
@@ -125,6 +205,14 @@ fn deliberate_lifecycle_and_busy_refusals_are_connection_local() {
 }
 
 #[test]
+fn unresolved_custody_is_loop_fatal_even_for_local_primary_errors() {
+    let error =
+        super::unresolved_custody_error(crate::automation::store::StoreError::ConcurrentMutation);
+    assert!(super::AutomationService::fatal_channel_error(&error));
+    assert!(matches!(error, ServiceError::FatalDrainFailed { .. }));
+}
+
+#[test]
 fn database_unavailability_and_integrity_failure_are_loop_fatal() {
     assert!(super::AutomationService::fatal_channel_error(
         &ServiceError::Store(crate::automation::store::StoreError::DatabaseUnavailable)
@@ -146,6 +234,9 @@ fn database_unavailability_and_integrity_failure_are_loop_fatal() {
     ));
     assert!(super::AutomationService::fatal_channel_error(
         &ServiceError::Store(crate::automation::store::StoreError::ObservationUnavailable)
+    ));
+    assert!(super::AutomationService::fatal_channel_error(
+        &ServiceError::Store(crate::automation::store::StoreError::TerminationUnavailable)
     ));
 }
 

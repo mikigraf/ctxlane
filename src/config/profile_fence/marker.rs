@@ -63,12 +63,14 @@ pub(super) struct OpenedMarker {
 pub(super) enum NewMarkerFailure {
     Outer(Error),
     CleanupDeferred(Error),
+    EffectRefused,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 enum MarkerCreationFailure {
     BeforeCreate(Error),
     AfterCreate(Error),
+    EffectRefused,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -100,6 +102,17 @@ pub(super) fn create_new_marker(
     profile_ref: &ProfileId,
     profile_uid: &ProfileUid,
 ) -> std::result::Result<OpenedMarker, NewMarkerFailure> {
+    create_new_marker_with_effect_gate(path, installation_uid, profile_ref, profile_uid, || true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn create_new_marker_with_effect_gate(
+    path: &Path,
+    installation_uid: &InstallationUid,
+    profile_ref: &ProfileId,
+    profile_uid: &ProfileUid,
+    effect_gate: impl FnOnce() -> bool,
+) -> std::result::Result<OpenedMarker, NewMarkerFailure> {
     let parent = marker_parent(path).map_err(NewMarkerFailure::Outer)?;
     match fs::symlink_metadata(path) {
         Ok(_) => return Err(NewMarkerFailure::CleanupDeferred(orphan_fence())),
@@ -108,7 +121,7 @@ pub(super) fn create_new_marker(
     }
     let fence_id = generate_fence_id().map_err(NewMarkerFailure::Outer)?;
     let expected_bytes = encode_marker(installation_uid, profile_ref, profile_uid, &fence_id);
-    match create_marker(&parent, path, &expected_bytes) {
+    match create_marker(&parent, path, &expected_bytes, effect_gate) {
         Ok(()) => {}
         Err(MarkerCreationFailure::BeforeCreate(Error::WriteFile { source, .. }))
             if source.kind() == std::io::ErrorKind::AlreadyExists =>
@@ -117,6 +130,9 @@ pub(super) fn create_new_marker(
         }
         Err(MarkerCreationFailure::BeforeCreate(error)) => {
             return Err(NewMarkerFailure::Outer(error));
+        }
+        Err(MarkerCreationFailure::EffectRefused) => {
+            return Err(NewMarkerFailure::EffectRefused);
         }
         Err(MarkerCreationFailure::AfterCreate(error)) => {
             return Err(NewMarkerFailure::CleanupDeferred(error));
@@ -135,12 +151,16 @@ fn create_marker(
     parent: &File,
     path: &Path,
     bytes: &[u8],
+    effect_gate: impl FnOnce() -> bool,
 ) -> std::result::Result<(), MarkerCreationFailure> {
     use std::os::unix::fs::PermissionsExt;
 
     let leaf = path
         .file_name()
         .ok_or_else(|| MarkerCreationFailure::BeforeCreate(unsafe_fence()))?;
+    if !effect_gate() {
+        return Err(MarkerCreationFailure::EffectRefused);
+    }
     let owned = rustix::fs::openat(
         parent,
         Path::new(leaf),

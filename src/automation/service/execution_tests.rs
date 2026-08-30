@@ -30,6 +30,28 @@ fn fatal_execution_store_errors_preserve_the_original_classification() {
     );
 }
 
+#[test]
+fn expired_started_cleanup_retains_only_unresolved_live_custody() {
+    use crate::automation::store::{FixedHarnessFinalization, StoreError};
+
+    assert_eq!(
+        expired_started_cleanup_decision(FixedHarnessFinalization::Finished),
+        ExpiredStartedCleanupDecision::Finished
+    );
+    assert_eq!(
+        expired_started_cleanup_decision(FixedHarnessFinalization::RecoverySealed(
+            StoreError::RecoveryRequired,
+        )),
+        ExpiredStartedCleanupDecision::RecoverySealed(StoreError::RecoveryRequired)
+    );
+    assert_eq!(
+        expired_started_cleanup_decision(FixedHarnessFinalization::RetryUnresolved(
+            StoreError::TerminationUnavailable,
+        )),
+        ExpiredStartedCleanupDecision::RetainUnresolved(StoreError::TerminationUnavailable)
+    );
+}
+
 fn encoded_result(request_id: &str, already_journaled: bool) -> Vec<u8> {
     serde_json::to_vec(&execution_result_wire(request_id, already_journaled))
         .unwrap_or_else(|_| panic!("result"))

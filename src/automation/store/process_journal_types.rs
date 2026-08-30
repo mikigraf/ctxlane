@@ -382,6 +382,10 @@ impl PreparedExecution {
     pub(super) fn mark_commit_attempted(&mut self) {
         self.consumed = true;
     }
+
+    pub(in crate::automation::store) fn restore_for_exact_starting_reconciliation(&mut self) {
+        self.consumed = false;
+    }
 }
 
 pub(super) struct HarnessHandshakeEvidence {

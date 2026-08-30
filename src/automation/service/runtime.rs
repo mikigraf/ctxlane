@@ -10,7 +10,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use super::channel::{
     ConnectionAction, ConnectionCapacity, ConnectionLoopBudget, ConnectionPermit, DispatchDecision,
-    OneRecordState, ReadOutcome, RequestDeadline, WriteOutcome, decide_dispatch,
+    OneRecordState, ReadOutcome, RequestDeadline, WriteOutcome, decide_dispatch, send_if_current,
 };
 #[cfg(target_os = "linux")]
 use super::supervisor::{
@@ -131,6 +131,9 @@ struct LinuxServiceRuntime {
     service: AutomationService,
     listener: LinuxServiceListener,
     generation: ServiceClockGeneration,
+    /// Last complete wall/monotonic sample. Drain uses this conservative
+    /// generation-bound value if a fresh wall sample is unavailable.
+    last_valid_clock: ClockSample,
     pending: Vec<PendingConnection>,
     capacity: ConnectionCapacity,
     loop_budget: ConnectionLoopBudget,
@@ -141,6 +144,7 @@ struct PendingConnection {
     channel: crate::automation::attestation::LinuxAuthenticatedChannel<OwnedFd>,
     state: OneRecordState,
     response: Option<Vec<u8>>,
+    request_deadline: Option<RequestDeadline>,
     _permit: ConnectionPermit,
 }
 
@@ -164,13 +168,14 @@ impl LinuxServiceRuntime {
             return Err(ServiceError::UnsupportedPlatform);
         }
         let wall = sample_wall().map_err(|_| ServiceError::InvalidRequest)?;
+        let initial_monotonic = MonotonicMoment::from_duration_since_epoch(epoch.elapsed());
         let mut service = AutomationService::open_with_clock(
             paths,
             installation_uid,
             authority,
             &wall,
             evidence,
-            MonotonicMoment::from_duration_since_epoch(epoch.elapsed()),
+            initial_monotonic,
         )?;
         let generation = service.service_clock_generation();
         if generation.get() == 0 {
@@ -202,6 +207,7 @@ impl LinuxServiceRuntime {
             service,
             listener,
             generation,
+            last_valid_clock: ClockSample::new(wall, initial_monotonic, generation),
             pending: Vec::with_capacity(usize::from(limits.max_connections)),
             capacity: ConnectionCapacity::new(
                 limits.max_connections,
@@ -211,13 +217,15 @@ impl LinuxServiceRuntime {
         })
     }
 
-    fn sample_clock(&self) -> Result<ClockSample, ServiceError> {
+    fn sample_clock(&mut self) -> Result<ClockSample, ServiceError> {
         let wall = sample_wall()?;
-        Ok(ClockSample::new(
+        let clock = ClockSample::new(
             wall,
             MonotonicMoment::from_duration_since_epoch(self.epoch.elapsed()),
             self.generation,
-        ))
+        );
+        self.last_valid_clock = clock.clone();
+        Ok(clock)
     }
 
     fn accept_ready(&mut self, limit: usize) -> Result<usize, ServiceError> {
@@ -261,6 +269,7 @@ impl LinuxServiceRuntime {
                 channel,
                 state: OneRecordState::accepted(now, timeout),
                 response: None,
+                request_deadline: None,
                 _permit: permit,
             });
         }
@@ -338,7 +347,14 @@ impl LinuxServiceRuntime {
                                 let deadline_guard = self
                                     .service
                                     .install_request_deadline(request_deadline.instant())?;
-                                let dispatch_clock = sample_wall().map(|wall| {
+                                let before_dispatch = Instant::now();
+                                let dispatch_clock = request_deadline
+                                    .run_if_current(before_dispatch, sample_wall)
+                                    .ok_or(ServiceError::Store(
+                                        crate::automation::store::StoreError::RequestDeadlineExceeded,
+                                    ))
+                                    .and_then(|sample| sample)
+                                    .map(|wall| {
                                     ClockSample::new(
                                         wall,
                                         MonotonicMoment::from_duration_since_epoch(
@@ -348,9 +364,22 @@ impl LinuxServiceRuntime {
                                     )
                                 });
                                 let response = match dispatch_clock {
-                                    Ok(clock) => self
-                                        .service
-                                        .response_for_authenticated_message(&message, &clock),
+                                    Ok(clock) => {
+                                        self.last_valid_clock = clock.clone();
+                                        request_deadline
+                                            .run_if_current(Instant::now(), || {
+                                                self.service.response_for_authenticated_message(
+                                                    &message,
+                                                    &clock,
+                                                    crate::automation::profile_readiness::ProbeDeadline::at(
+                                                        request_deadline.instant(),
+                                                    ),
+                                                )
+                                            })
+                                            .unwrap_or(Err(ServiceError::Store(
+                                                crate::automation::store::StoreError::RequestDeadlineExceeded,
+                                            )))
+                                    }
                                     Err(error) => Err(error),
                                 };
                                 let deadline_vetoed =
@@ -371,6 +400,7 @@ impl LinuxServiceRuntime {
                                             ReadOutcome::Malformed
                                         } else {
                                             pending.response = Some(response);
+                                            pending.request_deadline = Some(request_deadline);
                                             pending.state.queue_response(
                                                 after_dispatch,
                                                 Duration::from_millis(u64::from(
@@ -413,15 +443,22 @@ impl LinuxServiceRuntime {
                     true
                 } else if events.intersects(PollFlags::OUT | PollFlags::ERR | PollFlags::HUP) {
                     let response = pending.response.as_deref().unwrap_or_default();
-                    let outcome = match pending
-                        .channel
-                        .send_message(&self.service.authority, response)
-                    {
-                        Ok(()) => WriteOutcome::Sent,
-                        Err(crate::automation::attestation::ChannelIoError::WouldBlock) => {
-                            WriteOutcome::WouldBlock
-                        }
-                        Err(_) => WriteOutcome::Failed,
+                    let send = pending.request_deadline.and_then(|deadline| {
+                        send_if_current(deadline, Instant::now(), || {
+                            pending
+                                .channel
+                                .send_message(&self.service.authority, response)
+                        })
+                    });
+                    let outcome = match send {
+                        None => WriteOutcome::Failed,
+                        Some(result) => match result {
+                            Ok(()) => WriteOutcome::Sent,
+                            Err(crate::automation::attestation::ChannelIoError::WouldBlock) => {
+                                WriteOutcome::WouldBlock
+                            }
+                            Err(_) => WriteOutcome::Failed,
+                        },
                     };
                     matches!(
                         pending.state.on_write(Instant::now(), outcome),
@@ -636,40 +673,110 @@ fn supervisor_error(error: SupervisorError) -> ServiceError {
 }
 
 #[cfg(target_os = "linux")]
+struct CustodyRetryPolicy {
+    attempts: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl CustodyRetryPolicy {
+    const FAST_RETRIES: u32 = 4;
+    const MAX_DELAY: Duration = Duration::from_secs(1);
+
+    const fn new() -> Self {
+        Self { attempts: 0 }
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let attempt = self.attempts;
+        self.attempts = self.attempts.saturating_add(1);
+        if attempt < Self::FAST_RETRIES {
+            Duration::from_millis(10_u64 << attempt)
+        } else {
+            let exponent = (attempt - Self::FAST_RETRIES).min(6);
+            Duration::from_millis(100_u64 << exponent).min(Self::MAX_DELAY)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn finalize_draining_runtime(
     runtime: &mut LinuxServiceRuntime,
     supervisor: &mut ServiceSupervisor,
 ) -> Result<(), super::FinalizationFailures> {
-    supervisor
-        .finalize(|| {
+    let mut accumulated = super::FinalizationFailures::default();
+    let mut probe_pool_attempted = false;
+    let mut first_failure_batch = true;
+    let mut latest_retry_batch: Option<super::FinalizationFailures> = None;
+    let mut custody_retry = CustodyRetryPolicy::new();
+    loop {
+        let (clock, clock_error) = match runtime.sample_clock() {
+            Ok(clock) => (clock, None),
+            Err(error) => (runtime.last_valid_clock.clone(), Some(error)),
+        };
+        let outcome = supervisor.finalize(|| {
             let mut failures = super::FinalizationFailures::default();
-            match runtime.sample_clock() {
-                Ok(clock) => {
-                    let mut harness_failures = runtime.service.finish_held_fixed_harnesses(&clock);
-                    failures.append(&mut harness_failures);
-                }
-                Err(error) => failures.push(error),
+            if let Some(error) = clock_error {
+                failures.push(error);
             }
-            if !crate::automation::profile_readiness::shutdown_bounded_probe_pool(
-                Duration::from_millis(50),
-            ) {
-                failures.push(ServiceError::StoreFailed);
+            let mut harness_failures = runtime.service.finish_held_fixed_harnesses(&clock);
+            failures.append(&mut harness_failures);
+            if !probe_pool_attempted {
+                probe_pool_attempted = true;
+                if !crate::automation::profile_readiness::shutdown_bounded_probe_pool(
+                    Duration::from_millis(50),
+                ) {
+                    failures.push(ServiceError::StoreFailed);
+                }
             }
             if failures.is_empty() {
                 Ok(())
             } else {
                 Err(failures)
             }
-        })
-        .map(|_| ())
-        .map_err(|error| match error {
-            FinalizationError::NotDraining => {
-                let mut failures = super::FinalizationFailures::default();
-                failures.push(ServiceError::InvalidRequest);
-                failures
+        });
+        match outcome {
+            Ok(_) => {
+                if let Some(mut latest) = latest_retry_batch.take() {
+                    accumulated.append(&mut latest);
+                }
+                return if accumulated.is_empty() {
+                    Ok(())
+                } else {
+                    Err(accumulated)
+                };
             }
-            FinalizationError::Failed(error) => error,
-        })
+            Err(FinalizationError::NotDraining) => {
+                accumulated.push(ServiceError::InvalidRequest);
+                return Err(accumulated);
+            }
+            Err(FinalizationError::Failed(failures)) => {
+                if runtime.service.has_unresolved_fixed_harness_custody() {
+                    if first_failure_batch {
+                        let mut failures = failures;
+                        accumulated.append(&mut failures);
+                        first_failure_batch = false;
+                    } else {
+                        latest_retry_batch = Some(failures);
+                    }
+                    let delay = custody_retry.next_delay();
+                    // No in-scope guardian can safely accept an unjournaled
+                    // live child. After a finite fast-retry phase, remain
+                    // explicitly Draining and retry at a capped quiescent
+                    // cadence until reap or exact durable STARTING handoff.
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                let mut failures = failures;
+                accumulated.append(&mut failures);
+                // All failed holders were explicitly removed as
+                // recovery-sealed while the store remained live. Complete
+                // supervisor retention accounting with a successful empty
+                // finalizer before returning the accumulated diagnosis.
+                let _ = supervisor.finalize(|| Ok::<(), super::FinalizationFailures>(()));
+                return Err(accumulated);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -895,37 +1002,16 @@ pub(crate) fn service_status(paths: &AppPaths) -> Result<ServiceLifecycleStatus,
         {
             return Ok(ServiceLifecycleStatus::Unsafe);
         }
-        let Ok(final_lock) = fs::symlink_metadata(&lock_path) else {
-            return Ok(ServiceLifecycleStatus::Unsafe);
-        };
-        let Ok(final_socket) = fs::symlink_metadata(&socket_path) else {
-            return Ok(ServiceLifecycleStatus::Unsafe);
-        };
-        if !final_lock.is_file()
-            || final_lock.uid() != effective_uid
-            || (final_lock.mode() & 0o7777) != 0o600
-            || final_lock.nlink() != 1
-            || !final_socket.file_type().is_socket()
-            || final_socket.uid() != effective_uid
-            || (final_socket.mode() & 0o7777) != 0o600
-            || final_socket.nlink() != 1
-            || (final_socket.dev(), final_socket.ino()) != owner.socket_identity
-            || (final_lock.dev(), final_lock.ino()) != (opened.dev(), opened.ino())
-            || lock_holder_pid(&final_lock) != Some(owner.pid)
-            || !matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
-        {
-            return Ok(ServiceLifecycleStatus::Unsafe);
-        }
-        let Ok(final_record) = read_service_lock_record(&mut file) else {
-            return Ok(ServiceLifecycleStatus::Unsafe);
-        };
-        if !final_owner_identity_matches(
-            &record,
-            &owner,
-            &final_record,
-            read_boot_id().ok().as_deref(),
-            read_process_start_time(owner.pid).ok(),
-        ) {
+        let stable = double_collect_complete_status(|| {
+            collect_complete_status_snapshot(
+                &mut file,
+                &lock_path,
+                &socket_path,
+                effective_uid,
+                (opened.dev(), opened.ino()),
+            )
+        });
+        if !stable.is_some_and(|snapshot| snapshot.record == record && snapshot.owner == owner) {
             return Ok(ServiceLifecycleStatus::Unsafe);
         }
         Ok(ServiceLifecycleStatus::Running)
@@ -999,11 +1085,119 @@ fn lock_holder_pid(metadata: &fs::Metadata) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ServiceLockOwner {
     pid: u32,
     process_start: u64,
     boot_id: String,
     socket_identity: (u64, u64),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CompleteStatusSnapshot {
+    lock_identity: (u64, u64),
+    lock_owner: u32,
+    record: String,
+    owner: ServiceLockOwner,
+    boot_id: String,
+    process_start: u64,
+    socket_identity: (u64, u64),
+}
+
+#[cfg(target_os = "linux")]
+fn collect_complete_status_snapshot(
+    file: &mut fs::File,
+    lock_path: &Path,
+    socket_path: &Path,
+    effective_uid: u32,
+    opened_identity: (u64, u64),
+) -> Option<CompleteStatusSnapshot> {
+    let lock = fs::symlink_metadata(lock_path).ok()?;
+    let socket = fs::symlink_metadata(socket_path).ok()?;
+    if !lock.is_file()
+        || lock.uid() != effective_uid
+        || (lock.mode() & 0o7777) != 0o600
+        || lock.nlink() != 1
+        || (lock.dev(), lock.ino()) != opened_identity
+        || !socket.file_type().is_socket()
+        || socket.uid() != effective_uid
+        || (socket.mode() & 0o7777) != 0o600
+        || socket.nlink() != 1
+    {
+        return None;
+    }
+    match file.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => {}
+        Ok(()) => {
+            let _ = file.unlock();
+            return None;
+        }
+        Err(_) => return None,
+    }
+    let record = read_service_lock_record(file).ok()?;
+    let owner = parse_service_lock_record(&record)?;
+    let lock_owner = lock_holder_pid(&lock)?;
+    let boot_id = read_boot_id().ok()?;
+    let process_start = read_process_start_time(owner.pid).ok()?;
+    let socket_identity = (socket.dev(), socket.ino());
+    if lock_owner != owner.pid
+        || boot_id != owner.boot_id
+        || process_start != owner.process_start
+        || socket_identity != owner.socket_identity
+    {
+        return None;
+    }
+    Some(CompleteStatusSnapshot {
+        lock_identity: opened_identity,
+        lock_owner,
+        record,
+        owner,
+        boot_id,
+        process_start,
+        socket_identity,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn double_collect_complete_status(
+    mut collect: impl FnMut() -> Option<CompleteStatusSnapshot>,
+) -> Option<CompleteStatusSnapshot> {
+    let first = collect()?;
+    let second = collect()?;
+    (first == second).then_some(second)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn double_collect_complete_status_with_gate(
+    mut collect: impl FnMut() -> Option<CompleteStatusSnapshot>,
+    between_collects: impl FnOnce(),
+) -> Option<CompleteStatusSnapshot> {
+    let first = collect()?;
+    between_collects();
+    let second = collect()?;
+    (first == second).then_some(second)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl CompleteStatusSnapshot {
+    fn test_fixture(pid: u32, process_start: u64, socket_identity: (u64, u64)) -> Self {
+        let owner = ServiceLockOwner {
+            pid,
+            process_start,
+            boot_id: "boot-id".to_owned(),
+            socket_identity,
+        };
+        Self {
+            lock_identity: (5, 6),
+            lock_owner: pid,
+            record: format!("pid={pid};start={process_start}"),
+            owner,
+            boot_id: "boot-id".to_owned(),
+            process_start,
+            socket_identity,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1200,6 +1394,50 @@ mod tests {
     }
 
     #[test]
+    fn complete_status_snapshot_requires_two_identical_collects() {
+        let stable = CompleteStatusSnapshot::test_fixture(42, 99, (7, 8));
+        assert_eq!(
+            double_collect_complete_status(|| Some(stable.clone())),
+            Some(stable.clone())
+        );
+
+        for changed in [
+            CompleteStatusSnapshot::test_fixture(42, 100, (7, 8)),
+            CompleteStatusSnapshot::test_fixture(43, 99, (7, 8)),
+            CompleteStatusSnapshot::test_fixture(42, 99, (7, 9)),
+        ] {
+            let mut calls = 0;
+            assert_eq!(
+                double_collect_complete_status(|| {
+                    calls += 1;
+                    Some(if calls == 1 {
+                        stable.clone()
+                    } else {
+                        changed.clone()
+                    })
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn custody_retry_policy_exhausts_fast_budget_then_enters_capped_quiescence() {
+        let mut policy = CustodyRetryPolicy::new();
+        for expected in [10, 20, 40, 80].map(Duration::from_millis) {
+            assert_eq!(policy.next_delay(), expected);
+        }
+        for _ in 0..16 {
+            let delay = policy.next_delay();
+            assert!(delay >= Duration::from_millis(100));
+            assert!(delay <= CustodyRetryPolicy::MAX_DELAY);
+        }
+        policy.attempts = u32::MAX;
+        assert_eq!(policy.next_delay(), CustodyRetryPolicy::MAX_DELAY);
+        assert_eq!(policy.attempts, u32::MAX);
+    }
+
+    #[test]
     fn running_status_correlates_lock_owner_without_connecting() {
         let temporary = tempfile::TempDir::new().expect("temporary directory");
         let paths = AppPaths::for_root(temporary.path());
@@ -1250,6 +1488,65 @@ mod tests {
             "status inspection must not create service connections"
         );
 
+        let mut inspector = fs::OpenOptions::new()
+            .read(true)
+            .open(paths.automation_service_lock())
+            .expect("open independent status inspector");
+        let opened = inspector.metadata().expect("inspector metadata");
+        let opened_identity = (opened.dev(), opened.ino());
+        let effective_uid = rustix::process::geteuid().as_raw();
+        let changed_birth = record.replace(
+            &format!(
+                "start={}",
+                read_process_start_time(std::process::id()).expect("process birth")
+            ),
+            "start=0",
+        );
+        assert!(
+            double_collect_complete_status_with_gate(
+                || {
+                    collect_complete_status_snapshot(
+                        &mut inspector,
+                        &paths.automation_service_lock(),
+                        &paths.automation_controller_socket(),
+                        effective_uid,
+                        opened_identity,
+                    )
+                },
+                || {
+                    lock.set_len(0).expect("truncate raced record");
+                    lock.rewind().expect("rewind raced record");
+                    lock.write_all(changed_birth.as_bytes())
+                        .expect("rewrite same lock inode");
+                    lock.sync_all().expect("sync raced record");
+                },
+            )
+            .is_none(),
+            "same-inode record/process-birth mutation must invalidate the pair"
+        );
+        lock.set_len(0).expect("truncate restored record");
+        lock.rewind().expect("rewind restored record");
+        lock.write_all(record.as_bytes()).expect("restore record");
+        lock.sync_all().expect("sync restored record");
+
+        assert!(
+            double_collect_complete_status_with_gate(
+                || {
+                    collect_complete_status_snapshot(
+                        &mut inspector,
+                        &paths.automation_service_lock(),
+                        &paths.automation_controller_socket(),
+                        effective_uid,
+                        opened_identity,
+                    )
+                },
+                || lock.unlock().expect("release holder between collects"),
+            )
+            .is_none(),
+            "holder release between complete collects must invalidate Running"
+        );
+        lock.try_lock().expect("restore lock holder");
+
         for stale in [
             record.replace(&format!("pid={}", std::process::id()), "pid=4294967295"),
             record.replace(
@@ -1288,6 +1585,33 @@ mod tests {
             "an unlocked lock cannot authorize an existing socket"
         );
         lock.try_lock().expect("relock service lock");
+
+        let mut replacement_listener = None;
+        assert!(
+            double_collect_complete_status_with_gate(
+                || {
+                    collect_complete_status_snapshot(
+                        &mut inspector,
+                        &paths.automation_service_lock(),
+                        &paths.automation_controller_socket(),
+                        effective_uid,
+                        opened_identity,
+                    )
+                },
+                || {
+                    fs::remove_file(paths.automation_controller_socket())
+                        .expect("unlink original socket pathname");
+                    replacement_listener = Some(
+                        LinuxServiceListener::bind(&paths.automation_controller_socket(), 2)
+                            .expect("bind replacement socket"),
+                    );
+                },
+            )
+            .is_none(),
+            "socket replacement between complete collects must invalidate Running"
+        );
+        drop(replacement_listener);
+
         fs::remove_file(paths.automation_service_lock()).expect("unlink test lock path");
         fs::File::create(paths.automation_service_lock()).expect("replace lock path");
         fs::set_permissions(

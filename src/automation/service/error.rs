@@ -110,8 +110,19 @@ impl From<ServiceError> for ServiceFailureCause {
 impl ServiceError {
     pub(crate) fn with_finalization_failures(
         primary: Self,
-        finalization: FinalizationFailures,
+        mut finalization: FinalizationFailures,
     ) -> Self {
+        if let Self::FatalDrainFailed {
+            primary,
+            finalization: mut prior,
+        } = primary
+        {
+            prior.append(&mut finalization);
+            return Self::FatalDrainFailed {
+                primary,
+                finalization: prior,
+            };
+        }
         Self::FatalDrainFailed {
             primary: primary.into(),
             finalization,

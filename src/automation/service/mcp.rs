@@ -38,6 +38,15 @@ pub(crate) fn mcp_wire_from_authenticated_message(
     message: &AuthenticatedMessage<'_>,
     now: &crate::automation::lease::ClockSample,
 ) -> Result<Vec<u8>, ServiceError> {
+    mcp_wire_from_authenticated_message_with_deadline(service, message, now, None)
+}
+
+pub(crate) fn mcp_wire_from_authenticated_message_with_deadline(
+    service: &mut super::AutomationService,
+    message: &AuthenticatedMessage<'_>,
+    now: &crate::automation::lease::ClockSample,
+    request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
+) -> Result<Vec<u8>, ServiceError> {
     let paths = &service.paths;
     let authority = &service.authority;
     message
@@ -77,6 +86,7 @@ pub(crate) fn mcp_wire_from_authenticated_message(
                 params.probe_timeout_milliseconds,
                 now.wall(),
                 false,
+                request_deadline,
             )?
         }
         AutomationOperation::ProfileResolve => {
@@ -98,6 +108,7 @@ pub(crate) fn mcp_wire_from_authenticated_message(
                 timeout,
                 now.wall(),
                 true,
+                request_deadline,
             )?
         }
         AutomationOperation::LeaseAcquire => {
@@ -106,7 +117,14 @@ pub(crate) fn mcp_wire_from_authenticated_message(
             else {
                 return Err(ServiceError::InvalidRequest);
             };
-            handle_lease_acquire(service, message, &mcp_request.id, request, now)?
+            handle_lease_acquire(
+                service,
+                message,
+                &mcp_request.id,
+                request,
+                now,
+                request_deadline,
+            )?
         }
         AutomationOperation::LeaseRenew => {
             let crate::automation::mcp::contracts::McpToolParams::LeaseRenew(params) =
@@ -114,7 +132,14 @@ pub(crate) fn mcp_wire_from_authenticated_message(
             else {
                 return Err(ServiceError::InvalidRequest);
             };
-            handle_lease_renew(service, message, &mcp_request.id, params, now)?
+            handle_lease_renew(
+                service,
+                message,
+                &mcp_request.id,
+                params,
+                now,
+                request_deadline,
+            )?
         }
         AutomationOperation::LeaseRevoke => {
             let crate::automation::mcp::contracts::McpToolParams::LeaseRevoke(params) =
@@ -190,8 +215,14 @@ fn handle_lease_acquire(
     request_id: &McpRequestId,
     request: &crate::automation::contracts::IdentityLeaseRequest,
     now: &crate::automation::lease::ClockSample,
+    request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
 ) -> Result<Vec<u8>, ServiceError> {
-    match service.acquire_from_authenticated_request(message, request, now) {
+    match service.acquire_from_authenticated_request_with_deadline(
+        message,
+        request,
+        now,
+        request_deadline,
+    ) {
         Ok(response) => {
             let response = McpSuccessResponse::lease(request_id.clone(), &response);
             serde_json::to_vec(&response).map_err(|_| ServiceError::StoreFailed)
@@ -217,6 +248,7 @@ fn handle_lease_renew(
     request_id: &McpRequestId,
     params: &crate::automation::mcp::contracts::LeaseRenewParams,
     now: &crate::automation::lease::ClockSample,
+    request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
 ) -> Result<Vec<u8>, ServiceError> {
     message
         .revalidate(&service.authority)
@@ -244,7 +276,7 @@ fn handle_lease_renew(
             );
         }
     }
-    let policy = match current_renewal_policy(service, message, params, now) {
+    let policy = match current_renewal_policy(service, message, params, now, request_deadline) {
         Ok(policy) => policy,
         Err(error) => {
             return lifecycle_service_error(
@@ -407,6 +439,7 @@ fn current_renewal_policy(
     message: &AuthenticatedMessage<'_>,
     params: &crate::automation::mcp::contracts::LeaseRenewParams,
     now: &crate::automation::lease::ClockSample,
+    request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
 ) -> Result<EffectivePolicy, ServiceError> {
     // The ownership probe is performed before loading or parsing the signed
     // request. The request is never taken from the public MCP payload.
@@ -433,7 +466,7 @@ fn current_renewal_policy(
         return Err(ServiceError::LifecycleMutationUnavailable);
     };
     let activation = resolver
-        .resolve(&stored_request, &verified, now)
+        .resolve(&stored_request, &verified, now, request_deadline)
         .map_err(|_| ServiceError::InvalidRequest)?;
     if !activation.policy.matches_request_binding(
         &stored_request,
@@ -557,8 +590,9 @@ fn handle_profile_readiness(
     timeout: crate::automation::contracts::ProbeTimeoutMilliseconds,
     now: &UtcTimestamp,
     resolution: bool,
+    request_deadline: Option<crate::automation::profile_readiness::ProbeDeadline>,
 ) -> Result<Vec<u8>, ServiceError> {
-    let readiness = service.evaluate_profile_readiness(
+    let readiness = service.evaluate_profile_readiness_with_deadline(
         message.subject(),
         message.host_identity(),
         profile_uid,
@@ -567,6 +601,7 @@ fn handle_profile_readiness(
         role,
         timeout,
         now,
+        request_deadline,
     )?;
     let response = if resolution {
         McpSuccessResponse::profile_resolution(request_id.clone(), readiness)

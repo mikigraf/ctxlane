@@ -93,7 +93,37 @@ fn prepare(fixture: &Fixture) -> ProfileAutomationFenceGuard {
         ProfileAutomationFencePreparation::CleanupDeferred(error) => {
             panic!("new profile fence unexpectedly needs recovery: {error}")
         }
+        ProfileAutomationFencePreparation::EffectRefused => {
+            panic!("ordinary fence preparation gate is open")
+        }
     }
+}
+
+#[test]
+fn closed_effect_gate_at_marker_create_barrier_creates_nothing() {
+    let fixture = fixture();
+    let marker = fixture
+        .paths
+        .profile_automation_fence(fixture.profile.profile_uid());
+    let decision = prepare_profile_automation_fence_with_effect_gate(
+        &fixture.store,
+        &fixture.installation_uid,
+        &fixture.profile_id,
+        fixture.profile_id.provider(),
+        fixture.profile.profile_uid(),
+        || false,
+    )
+    .unwrap_or_else(|error| panic!("gated fence preparation: {error}"));
+
+    assert!(matches!(
+        decision,
+        ProfileAutomationFencePreparation::EffectRefused
+    ));
+    assert!(!marker.exists());
+    assert!(
+        !profile_automation_fence_presence(&fixture.paths, fixture.profile.profile_uid())
+            .unwrap_or_else(|error| panic!("fence presence: {error}"))
+    );
 }
 
 fn upgrade(guard: ProfileAutomationFenceGuard) -> ProfileAutomationFenceClearGuard {
