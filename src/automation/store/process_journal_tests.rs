@@ -140,7 +140,7 @@ fn prior_generation_launch_intent_without_birth_is_aborted_before_supervisor() {
     assert_eq!(graph.1, "NEVER_STARTED");
     assert_eq!(graph.2, "VERIFIED_ABSENT");
     assert_eq!(graph.3, "CLOSED");
-    assert_eq!(graph.4, "LEASE_TERMINAL");
+    assert_eq!(graph.4, "RECOVERY");
     assert_eq!(graph.5, "REVOKED");
     assert_eq!(graph.6, "NONE");
     assert!(!graph.7);

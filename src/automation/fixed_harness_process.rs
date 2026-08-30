@@ -458,17 +458,22 @@ pub(crate) fn launch<T: AdmissionToken>(
                 FixedHarnessProcessError::RequestDeadlineExceeded,
             )
         })?;
-        let child = Command::new(&canonical_executable)
+        let mut command = Command::new(&canonical_executable);
+        command
             .arg(FIXED_PROVIDER_ARGUMENT)
             .env_clear()
             .current_dir(FIXED_PROVIDER_WORKING_DIRECTORY)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| {
-                FixedHarnessLaunchFailure::BeforeSpawn(FixedHarnessProcessError::SpawnUnavailable)
-            })?;
+            .stderr(Stdio::null());
+        // The controller may itself inherit a non-CLOEXEC descriptor from its
+        // supervisor. Seal the forked descriptor table before exec without
+        // mutating the multithreaded parent, then independently attest the
+        // resulting child surface below.
+        agent_bridle_fdguard::deny_inherited_fds(&mut command);
+        let child = command.spawn().map_err(|_| {
+            FixedHarnessLaunchFailure::BeforeSpawn(FixedHarnessProcessError::SpawnUnavailable)
+        })?;
 
         let pid = u64::from(child.id());
         let child_pidfd = match process_supervisor::open_unbound_pidfd(pid) {
@@ -798,13 +803,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn launch_prepared(current: HarnessBinding) -> FixedHarnessProcess {
-        launch(
+        require_launched(launch(
             Token(AdmissionTokenState::Prepared),
             FixedHarnessConfig::fake_provider_v1(),
             current,
             current,
-        )
-        .unwrap_or_else(|error| panic!("launch failed: {error:?}"))
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn require_launched(
+        result: Result<FixedHarnessProcess, FixedHarnessLaunchFailure>,
+    ) -> FixedHarnessProcess {
+        match result {
+            Ok(process) => process,
+            Err(FixedHarnessLaunchFailure::AfterSpawnUnresolved {
+                mut custody,
+                primary,
+                cleanup,
+            }) => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    match custody.cancel_and_reap() {
+                        Ok(()) => panic!(
+                            "launch failed after bounded cleanup: primary={primary:?}, initial_cleanup={cleanup:?}"
+                        ),
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(error) => panic!(
+                            "launch custody remained unresolved: primary={primary:?}, initial_cleanup={cleanup:?}, retry={error:?}"
+                        ),
+                    }
+                }
+            }
+            Err(error) => panic!("launch failed: {error:?}"),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -993,7 +1027,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn credential_free_tool_probe_rejects_inherited_provider_socket() {
+    fn credential_free_tool_probe_removes_inherited_provider_socket() {
         use std::{
             os::{fd::AsFd, unix::net::UnixListener},
             path::PathBuf,
@@ -1002,13 +1036,13 @@ mod tests {
         const CHILD_MARKER_ENV: &str = "CTXLANE_INHERITED_FD_PROBE_CHILD_MARKER";
         const EXACT_TEST_NAME: &str = concat!(
             "automation::fixed_harness_process::tests::",
-            "credential_free_tool_probe_rejects_inherited_provider_socket"
+            "credential_free_tool_probe_removes_inherited_provider_socket"
         );
 
         let Some(child_marker) = std::env::var_os(CHILD_MARKER_ENV) else {
-            // Descriptor inheritance is process-global. Run the negative
-            // scenario in an exact-test child so its deliberate CLOEXEC
-            // mutation cannot contaminate concurrent launch tests.
+            // Descriptor inheritance is process-global. Run the hostile
+            // descriptor scenario in an exact-test child so its deliberate
+            // CLOEXEC mutation cannot contaminate concurrent launch tests.
             let temporary = tempfile::TempDir::new()
                 .unwrap_or_else(|error| panic!("inherited-fd parent tempdir: {error}"));
             let marker = temporary.path().join("completed");
@@ -1057,39 +1091,24 @@ mod tests {
             .unwrap_or_else(|error| panic!("clear execution socket close-on-exec: {error}"));
 
         let current = binding(3, 1, 2);
-        match launch(
+        let mut process = require_launched(launch(
             Token(AdmissionTokenState::Prepared),
             FixedHarnessConfig::fake_provider_v1(),
             current,
             current,
-        ) {
-            Err(FixedHarnessLaunchFailure::AfterSpawnReaped(
-                FixedHarnessProcessError::ObservationUnavailable,
-            )) => {}
-            Err(FixedHarnessLaunchFailure::AfterSpawnUnresolved {
-                mut custody,
-                primary,
-                cleanup,
-            }) => {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    match custody.cancel_and_reap() {
-                        Ok(()) => break,
-                        Err(_) if std::time::Instant::now() < deadline => {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        Err(error) => panic!(
-                            "inherited-fd child custody remained unresolved: primary={primary:?}, initial_cleanup={cleanup:?}, retry={error:?}"
-                        ),
-                    }
-                }
-                assert_eq!(primary, FixedHarnessProcessError::ObservationUnavailable);
-            }
-            Ok(mut process) => {
-                let cleanup = process.cancel();
-                panic!("inherited descriptors unexpectedly launched: cleanup={cleanup:?}");
-            }
-            Err(error) => panic!("unexpected inherited-fd launch result: {error:?}"),
+        ));
+        assert_fixed_surface(&process);
+        process
+            .cancel()
+            .unwrap_or_else(|error| panic!("cancel sanitized launch: {error:?}"));
+
+        for socket in [&provider_socket, &control_socket, &execution_socket] {
+            assert!(
+                rustix::io::fcntl_getfd(socket.as_fd())
+                    .unwrap_or_else(|error| panic!("read parent socket flags: {error}"))
+                    .is_empty(),
+                "child-side descriptor sanitization changed the parent descriptor table"
+            );
         }
 
         assert!(credential_path.exists());
@@ -1138,13 +1157,12 @@ mod tests {
     #[test]
     fn stop_rejects_stale_binding_without_killing_owned_process() {
         let current = binding(3, 1, 2);
-        let mut process = launch(
+        let mut process = require_launched(launch(
             Token(AdmissionTokenState::Prepared),
             FixedHarnessConfig::fake_provider_v1(),
             current,
             current,
-        )
-        .unwrap_or_else(|error| panic!("launch failed: {error:?}"));
+        ));
         assert_eq!(
             process.stop(binding(4, 1, 2)),
             Err(FixedHarnessProcessError::StaleGeneration)
@@ -1176,13 +1194,12 @@ mod tests {
     #[test]
     fn poll_exit_records_an_unrequested_child_exit_without_signalling() {
         let current = binding(3, 1, 2);
-        let mut process = launch(
+        let mut process = require_launched(launch(
             Token(AdmissionTokenState::Prepared),
             FixedHarnessConfig::fake_provider_v1(),
             current,
             current,
-        )
-        .unwrap_or_else(|error| panic!("launch failed: {error:?}"));
+        ));
         process
             .child
             .kill()
