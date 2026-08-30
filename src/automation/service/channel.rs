@@ -574,6 +574,24 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_custody_from_deadline_veto_forces_fatal_dispatch() {
+        let now = Instant::now();
+        let error = super::super::unresolved_custody_error(
+            crate::automation::store::StoreError::RequestDeadlineExceeded,
+        );
+
+        assert_eq!(
+            decide_dispatch::<()>(
+                crate::automation::store::RequestDeadlineOutcome::CommitRefused,
+                RequestDeadline::at(now),
+                now,
+                Err(error.clone()),
+            ),
+            DispatchDecision::Fatal(error),
+        );
+    }
+
+    #[test]
     fn only_successful_late_dispatches_are_silently_closed() {
         let now = Instant::now();
         let deadline = RequestDeadline::at(now);

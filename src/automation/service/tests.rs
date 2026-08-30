@@ -209,7 +209,14 @@ fn unresolved_custody_is_loop_fatal_even_for_local_primary_errors() {
     let error =
         super::unresolved_custody_error(crate::automation::store::StoreError::ConcurrentMutation);
     assert!(super::AutomationService::fatal_channel_error(&error));
-    assert!(matches!(error, ServiceError::FatalDrainFailed { .. }));
+    assert_eq!(
+        error,
+        ServiceError::UnresolvedCustody {
+            primary: super::ServiceFailureCause::Store(
+                crate::automation::store::StoreError::ConcurrentMutation,
+            ),
+        }
+    );
 }
 
 #[test]

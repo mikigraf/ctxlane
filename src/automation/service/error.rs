@@ -31,6 +31,8 @@ pub(crate) enum ServiceError {
     CallerUnauthenticated,
     #[error("this platform does not support the automation service")]
     UnsupportedPlatform,
+    #[error("service is draining unresolved process custody: primary={primary:?}")]
+    UnresolvedCustody { primary: ServiceFailureCause },
     #[error(
         "service failed and fixed-harness finalization also failed: primary={primary:?}, finalization={finalization:?}"
     )]
@@ -97,7 +99,8 @@ impl From<ServiceError> for ServiceFailureCause {
             ServiceError::LifecycleMutationUnavailable => Self::LifecycleMutationUnavailable,
             ServiceError::CallerUnauthenticated => Self::CallerUnauthenticated,
             ServiceError::UnsupportedPlatform => Self::UnsupportedPlatform,
-            ServiceError::FatalDrainFailed { primary, .. } => primary,
+            ServiceError::UnresolvedCustody { primary }
+            | ServiceError::FatalDrainFailed { primary, .. } => primary,
             ServiceError::FinalizationFailed { finalization } => finalization
                 .causes
                 .into_iter()
@@ -161,6 +164,7 @@ impl ServiceError {
             Self::CallerUnauthenticated => AutomationErrorCode::CallerUnauthenticated,
             Self::StoreFailed
             | Self::LifecycleMutationUnavailable
+            | Self::UnresolvedCustody { .. }
             | Self::FatalDrainFailed { .. }
             | Self::FinalizationFailed { .. } => AutomationErrorCode::StoreUnavailable,
             Self::Store(error) => {
@@ -319,6 +323,27 @@ mod tests {
                     ServiceFailureCause::Store(StoreError::IntegrityCheckFailed),
                     ServiceFailureCause::Store(StoreError::ObservationUnavailable),
                 ]),
+            }
+        );
+    }
+
+    #[test]
+    fn unresolved_custody_becomes_drain_failure_only_when_finalization_fails() {
+        let primary = ServiceFailureCause::Store(StoreError::RequestDeadlineExceeded);
+        let combined = ServiceError::with_finalization_failures(
+            ServiceError::UnresolvedCustody { primary },
+            FinalizationFailures::from_causes(vec![ServiceFailureCause::Store(
+                StoreError::ObservationUnavailable,
+            )]),
+        );
+
+        assert_eq!(
+            combined,
+            ServiceError::FatalDrainFailed {
+                primary,
+                finalization: FinalizationFailures::from_causes(vec![ServiceFailureCause::Store(
+                    StoreError::ObservationUnavailable
+                ),]),
             }
         );
     }

@@ -114,9 +114,8 @@ pub(crate) enum HolderFinalizationDisposition {
 pub(crate) fn unresolved_custody_error(
     error: crate::automation::store::StoreError,
 ) -> ServiceError {
-    ServiceError::FatalDrainFailed {
+    ServiceError::UnresolvedCustody {
         primary: ServiceFailureCause::Store(error),
-        finalization: FinalizationFailures::default(),
     }
 }
 
@@ -217,6 +216,7 @@ impl AutomationService {
     fn fatal_channel_error(error: &ServiceError) -> bool {
         match error {
             ServiceError::StoreFailed
+            | ServiceError::UnresolvedCustody { .. }
             | ServiceError::FatalDrainFailed { .. }
             | ServiceError::FinalizationFailed { .. } => true,
             ServiceError::Store(error) => !matches!(
