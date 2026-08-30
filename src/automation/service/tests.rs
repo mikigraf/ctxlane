@@ -267,15 +267,22 @@ fn error_projection_is_code_only_and_correlated() {
 #[test]
 #[cfg(target_os = "linux")]
 fn status_reflects_socket_state() {
-    use super::service_status;
+    use super::{ServiceLifecycleStatus, service_status};
     use crate::config::AppPaths;
+    use std::os::unix::fs::PermissionsExt;
+
     let tmpdir = tempfile::TempDir::new().expect("create tmpdir");
     let paths = AppPaths::for_root(tmpdir.path());
-    use super::ServiceLifecycleStatus;
     assert!(matches!(
         service_status(&paths),
         Ok(ServiceLifecycleStatus::Stopped)
     ));
+    std::fs::create_dir_all(paths.automation_state_dir()).expect("create automation state");
+    std::fs::set_permissions(
+        paths.automation_state_dir(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .expect("secure automation state");
     std::fs::File::create(paths.automation_controller_socket()).expect("create file");
     assert!(matches!(
         service_status(&paths),

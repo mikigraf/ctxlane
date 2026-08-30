@@ -592,22 +592,23 @@ mod tests {
         fs::create_dir(&root).unwrap_or_else(|error| panic!("create test directory: {error}"));
         let _cleanup = CleanupPath(root.clone());
         let path = root.join("service.sock");
-        let listener =
+        let original_listener =
             UnixListener::bind(&path).unwrap_or_else(|error| panic!("bind test socket: {error}"));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .unwrap_or_else(|error| panic!("chmod test socket: {error}"));
-        let before = snapshot_service_socket(&path).unwrap_or_else(|_| panic!("initial snapshot"));
-        drop(listener);
-        let listener =
+        let before = snapshot_service_socket(&path).unwrap_or_else(|()| panic!("initial snapshot"));
+        fs::remove_file(&path)
+            .unwrap_or_else(|error| panic!("unlink original test socket: {error}"));
+        let replacement_listener =
             UnixListener::bind(&path).unwrap_or_else(|error| panic!("rebind test socket: {error}"));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .unwrap_or_else(|error| panic!("chmod replacement socket: {error}"));
         let after =
-            snapshot_service_socket(&path).unwrap_or_else(|_| panic!("replacement snapshot"));
+            snapshot_service_socket(&path).unwrap_or_else(|()| panic!("replacement snapshot"));
         assert_ne!(before, after);
         assert_eq!(before.parent_device, after.parent_device);
         assert_eq!(before.parent_inode, after.parent_inode);
-        drop(listener);
+        drop((original_listener, replacement_listener));
     }
 
     #[cfg(target_os = "linux")]

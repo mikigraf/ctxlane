@@ -4,7 +4,8 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -166,14 +167,20 @@ impl ProviderReadinessAdapter for CooperativeStall {
     }
 }
 
-struct DeadlineIgnoringStall;
+struct DeadlineIgnoringStall {
+    release: Arc<AtomicBool>,
+    entered: mpsc::Sender<()>,
+}
 
 impl ProviderReadinessAdapter for DeadlineIgnoringStall {
     fn probe(
         &self,
         _query: &ProviderReadinessQuery<'_>,
     ) -> Result<ProviderReadinessEvidence, ReadinessRefusal> {
-        std::thread::sleep(Duration::from_millis(200));
+        let _ = self.entered.send(());
+        while !self.release.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
         Err(ReadinessRefusal::InvalidMetadata)
     }
 }
@@ -194,43 +201,80 @@ fn provider_probe_deadline_bounds_a_cooperative_stall() {
         now: &now,
         deadline: ProbeDeadline::after(Duration::from_millis(5)),
     };
-    let started = Instant::now();
     assert_eq!(
         CooperativeStall.probe(&query),
         Err(ReadinessRefusal::ProbeTimedOut)
     );
-    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(query.deadline.expired());
 }
 
 #[test]
 fn bounded_probe_pool_times_out_ignoring_adapters_without_worker_growth() {
+    const ACTIVE_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+    const QUEUED_QUERY_TIMEOUT: Duration = Duration::from_millis(25);
+
+    let pool = Arc::new(ProbePool::create(None).unwrap_or_else(|_| panic!("create pool")));
+    let adapter_release = Arc::new(AtomicBool::new(false));
+    let (entered, entry_events) = mpsc::channel();
+    let adapter: Arc<dyn ProviderReadinessAdapter> = Arc::new(DeadlineIgnoringStall {
+        release: Arc::clone(&adapter_release),
+        entered,
+    });
     let profile_uid: ProfileUid = id("profile_01ARZ3NDEKTSV4RRFFQ69G5FAV");
     let profile_ref: ProfileRef = id("codex:automation");
     let environment: EnvironmentName = id("production");
     let now: UtcTimestamp = id("2026-08-24T10:00:00Z");
-    let adapter: Arc<dyn ProviderReadinessAdapter> = Arc::new(DeadlineIgnoringStall);
-    let started = Instant::now();
-    for _ in 0..8 {
+    let mut results = Vec::with_capacity(BOUNDED_PROBE_WORKERS * 2);
+
+    // Each timed-out call leaves one adapter occupying a fixed worker. The
+    // entry channel proves the job reached the deliberately uncooperative
+    // adapter instead of expiring in the queue.
+    for _ in 0..BOUNDED_PROBE_WORKERS {
         let query = ProviderReadinessQuery {
-            profile_uid: &profile_uid,
-            profile_ref: &profile_ref,
-            provider: Provider::Codex,
-            auth_mode: AutomationAuthMode::Wif,
-            environment: &environment,
-            role: AgentRole::Implementer,
-            now: &now,
-            deadline: ProbeDeadline::after(Duration::from_millis(5)),
+            deadline: ProbeDeadline::after(ACTIVE_QUERY_TIMEOUT),
+            ..adapter_query(&profile_uid, &profile_ref, &environment, &now)
         };
-        assert_eq!(
-            probe_with_bounded_executor(Arc::clone(&adapter), &query),
-            Err(ReadinessRefusal::ProbeTimedOut)
-        );
+        results.push(pool.probe(Arc::clone(&adapter), &query));
     }
-    assert!(started.elapsed() < Duration::from_millis(150));
-    assert_eq!(bounded_probe_worker_count(), 4);
-    let (active, queued, peak_active, peak_queued) = bounded_probe_work_snapshot();
-    assert!(active <= 4 && queued <= 8);
-    assert!(peak_active <= 4 && peak_queued <= 8);
+    let entry_count = entry_events.try_iter().count();
+    let workers_saturated = pool.work_snapshot();
+
+    // With all workers held, later probes must remain bounded and queued;
+    // they must not create replacement workers or invoke the adapter.
+    for _ in 0..BOUNDED_PROBE_WORKERS {
+        let query = ProviderReadinessQuery {
+            deadline: ProbeDeadline::after(QUEUED_QUERY_TIMEOUT),
+            ..adapter_query(&profile_uid, &profile_ref, &environment, &now)
+        };
+        results.push(pool.probe(Arc::clone(&adapter), &query));
+    }
+    let released_before_cleanup = adapter_release.load(Ordering::Acquire);
+    let worker_count = pool.worker_count();
+    let pool_saturated = pool.work_snapshot();
+    let extra_entries_before_cleanup = entry_events.try_iter().count();
+    let all_timed_out = results
+        .iter()
+        .all(|result| matches!(result, Err(ReadinessRefusal::ProbeTimedOut)));
+
+    adapter_release.store(true, Ordering::Release);
+    let shutdown = pool.shutdown(Duration::from_secs(5));
+    let extra_entries_after_cleanup = entry_events.try_iter().count();
+
+    assert_eq!(entry_count, BOUNDED_PROBE_WORKERS);
+    assert_eq!(workers_saturated.active, BOUNDED_PROBE_WORKERS);
+    assert_eq!(workers_saturated.queued, 0);
+    assert_eq!(workers_saturated.peak_active, BOUNDED_PROBE_WORKERS);
+    assert_eq!(results.len(), BOUNDED_PROBE_WORKERS * 2);
+    assert!(all_timed_out);
+    assert!(!released_before_cleanup);
+    assert_eq!(worker_count, BOUNDED_PROBE_WORKERS);
+    assert_eq!(pool_saturated.active, BOUNDED_PROBE_WORKERS);
+    assert_eq!(pool_saturated.queued, BOUNDED_PROBE_WORKERS);
+    assert_eq!(pool_saturated.peak_active, BOUNDED_PROBE_WORKERS);
+    assert_eq!(pool_saturated.peak_queued, BOUNDED_PROBE_WORKERS);
+    assert_eq!(extra_entries_before_cleanup, 0);
+    assert_eq!(extra_entries_after_cleanup, 0);
+    assert_eq!(shutdown, ProbeShutdown::Complete);
 }
 
 #[test]

@@ -138,7 +138,7 @@ fn prior_generation_launch_intent_without_birth_is_aborted_before_supervisor() {
         .unwrap_or_else(|error| panic!("startup graph: {error:?}"));
     assert_eq!(graph.0, "EXITED");
     assert_eq!(graph.1, "NEVER_STARTED");
-    assert_eq!(graph.2, "NONE");
+    assert_eq!(graph.2, "VERIFIED_ABSENT");
     assert_eq!(graph.3, "CLOSED");
     assert_eq!(graph.4, "LEASE_TERMINAL");
     assert_eq!(graph.5, "REVOKED");

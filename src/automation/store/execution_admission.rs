@@ -943,7 +943,7 @@ mod tests {
             None,
             [3, 4, 5, 6],
         );
-        let control = super::super::AuthenticatedRequestControl::new(
+        let control = AuthenticatedRequestControl::new(
             &lease_id,
             requested_version,
             &authenticated_caller,

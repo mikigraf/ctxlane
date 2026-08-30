@@ -593,24 +593,6 @@ pub(crate) fn probe_with_bounded_executor(
 }
 
 #[cfg(test)]
-fn bounded_probe_worker_count() -> usize {
-    BOUNDED_PROBE_WORKERS
-}
-
-#[cfg(test)]
-fn bounded_probe_work_snapshot() -> (usize, usize, usize, usize) {
-    bounded_probe_pool().map_or((0, 0, 0, 0), |pool| {
-        let snapshot = pool.work_snapshot();
-        (
-            snapshot.active,
-            snapshot.queued,
-            snapshot.peak_active,
-            snapshot.peak_queued,
-        )
-    })
-}
-
-#[cfg(test)]
 fn test_probe_job(
     adapter: Arc<dyn ProviderReadinessAdapter>,
     query: &ProviderReadinessQuery<'_>,

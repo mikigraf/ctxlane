@@ -40,6 +40,10 @@ const FIXED_PROVIDER_EXECUTABLE: &str = "/bin/sleep";
 // Keep the fake outside the controller/repository workspace.
 const FIXED_PROVIDER_WORKING_DIRECTORY: &str = "/";
 const FIXED_PROVIDER_ARGUMENT: &str = "86400";
+#[cfg(target_os = "linux")]
+const FIXED_PROVIDER_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const FIXED_PROVIDER_READY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Stable process state exposed to the crate-private execution boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -651,6 +655,7 @@ fn collect_evidence(
 ) -> Result<ProcessJournalEvidence, FixedHarnessProcessError> {
     let pid_text = pid.to_string();
     let proc_root = PathBuf::from("/proc").join(&pid_text);
+    wait_for_fixed_provider_readiness(&proc_root)?;
     let proc_executable = fs::canonicalize(proc_root.join("exe"))
         .map_err(|_| FixedHarnessProcessError::ObservationUnavailable)?;
     if proc_executable != expected_executable {
@@ -719,6 +724,32 @@ fn collect_evidence(
         cgroup_digest,
         binding,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_fixed_provider_readiness(proc_root: &Path) -> Result<(), FixedHarnessProcessError> {
+    let deadline = std::time::Instant::now() + FIXED_PROVIDER_READY_TIMEOUT;
+    loop {
+        let stat = fs::read_to_string(proc_root.join("stat"))
+            .map_err(|_| FixedHarnessProcessError::ObservationUnavailable)?;
+        let closing_comm = stat
+            .rfind(')')
+            .ok_or(FixedHarnessProcessError::ObservationUnavailable)?;
+        match stat[closing_comm + 1..].split_whitespace().next() {
+            // The fixed provider is /bin/sleep. Reaching an interruptible
+            // sleep proves that its dynamic loader and process startup have
+            // completed, so transient loader descriptors cannot be mistaken
+            // for inherited controller capabilities.
+            Some("S") => return Ok(()),
+            Some("Z" | "X") | None => {
+                return Err(FixedHarnessProcessError::ObservationUnavailable);
+            }
+            Some(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(FIXED_PROVIDER_READY_POLL_INTERVAL);
+            }
+            Some(_) => return Err(FixedHarnessProcessError::ObservationUnavailable),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -841,7 +872,7 @@ mod tests {
         let evidence = process.evidence();
         assert_fixed_surface(&process);
 
-        let debug = format!("{process:?} {:?}", evidence);
+        let debug = format!("{process:?} {evidence:?}");
         for forbidden in ["/bin/sleep", "86400", "argv", "credential", "secret"] {
             assert!(
                 !debug.contains(forbidden),
@@ -968,6 +999,41 @@ mod tests {
             path::PathBuf,
         };
 
+        const CHILD_MARKER_ENV: &str = "CTXLANE_INHERITED_FD_PROBE_CHILD_MARKER";
+        const EXACT_TEST_NAME: &str = concat!(
+            "automation::fixed_harness_process::tests::",
+            "credential_free_tool_probe_rejects_inherited_provider_socket"
+        );
+
+        let Some(child_marker) = std::env::var_os(CHILD_MARKER_ENV) else {
+            // Descriptor inheritance is process-global. Run the negative
+            // scenario in an exact-test child so its deliberate CLOEXEC
+            // mutation cannot contaminate concurrent launch tests.
+            let temporary = tempfile::TempDir::new()
+                .unwrap_or_else(|error| panic!("inherited-fd parent tempdir: {error}"));
+            let marker = temporary.path().join("completed");
+            let current_test = std::env::current_exe()
+                .unwrap_or_else(|error| panic!("resolve current test executable: {error}"));
+            let status = Command::new(current_test)
+                .arg("--exact")
+                .arg(EXACT_TEST_NAME)
+                .arg("--nocapture")
+                .env(CHILD_MARKER_ENV, &marker)
+                .status()
+                .unwrap_or_else(|error| panic!("run inherited-fd probe child: {error}"));
+            assert!(
+                status.success(),
+                "inherited-fd probe child failed: {status}"
+            );
+            let completed = fs::read(&marker)
+                .unwrap_or_else(|error| panic!("read inherited-fd child marker: {error}"));
+            assert_eq!(
+                completed, b"completed\n",
+                "exact inherited-fd probe child did not complete"
+            );
+            return;
+        };
+
         let temporary = tempfile::TempDir::new()
             .unwrap_or_else(|error| panic!("credential probe tempdir: {error}"));
         let credential_path: PathBuf = temporary.path().join("provider-credential");
@@ -991,23 +1057,45 @@ mod tests {
             .unwrap_or_else(|error| panic!("clear execution socket close-on-exec: {error}"));
 
         let current = binding(3, 1, 2);
-        assert!(matches!(
-            launch(
-                Token(AdmissionTokenState::Prepared),
-                FixedHarnessConfig::fake_provider_v1(),
-                current,
-                current,
-            ),
+        match launch(
+            Token(AdmissionTokenState::Prepared),
+            FixedHarnessConfig::fake_provider_v1(),
+            current,
+            current,
+        ) {
             Err(FixedHarnessLaunchFailure::AfterSpawnReaped(
                 FixedHarnessProcessError::ObservationUnavailable,
-            ) | FixedHarnessLaunchFailure::AfterSpawnUnresolved {
-                primary: FixedHarnessProcessError::ObservationUnavailable,
-                ..
-            })
-        ));
+            )) => {}
+            Err(FixedHarnessLaunchFailure::AfterSpawnUnresolved {
+                mut custody,
+                primary,
+                cleanup,
+            }) => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    match custody.cancel_and_reap() {
+                        Ok(()) => break,
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(error) => panic!(
+                            "inherited-fd child custody remained unresolved: primary={primary:?}, initial_cleanup={cleanup:?}, retry={error:?}"
+                        ),
+                    }
+                }
+                assert_eq!(primary, FixedHarnessProcessError::ObservationUnavailable);
+            }
+            Ok(mut process) => {
+                let cleanup = process.cancel();
+                panic!("inherited descriptors unexpectedly launched: cleanup={cleanup:?}");
+            }
+            Err(error) => panic!("unexpected inherited-fd launch result: {error:?}"),
+        }
 
         assert!(credential_path.exists());
         assert!(socket_path.exists());
+        fs::write(child_marker, b"completed\n")
+            .unwrap_or_else(|error| panic!("write inherited-fd child marker: {error}"));
     }
 
     #[cfg(target_os = "linux")]
@@ -1099,10 +1187,17 @@ mod tests {
             .child
             .kill()
             .unwrap_or_else(|error| panic!("kill failed: {error}"));
-        let exit = process
-            .poll_exit()
-            .unwrap_or_else(|error| panic!("poll failed: {error:?}"))
-            .unwrap_or_else(|| panic!("child did not exit"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let exit = loop {
+            match process
+                .poll_exit()
+                .unwrap_or_else(|error| panic!("poll failed: {error:?}"))
+            {
+                Some(exit) => break exit,
+                None if std::time::Instant::now() < deadline => std::thread::yield_now(),
+                None => panic!("child did not exit before the test deadline"),
+            }
+        };
         assert!(!exit.was_requested());
         assert_eq!(process.status(), FixedHarnessProcessStatus::Terminated);
         assert_eq!(process.poll_exit(), Ok(Some(exit)));

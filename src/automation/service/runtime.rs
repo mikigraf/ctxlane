@@ -1321,6 +1321,7 @@ pub(crate) fn request_service_stop(
 }
 
 #[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::expect_used)]
 mod tests {
     use std::{
         fs,
