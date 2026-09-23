@@ -1,4 +1,4 @@
-# PRD: Production Automation Identity Plane
+# PRD: Production automation identity plane
 
 - **Project:** ctxlane
 - **Status:** Proposed implementation contract
@@ -9,15 +9,15 @@
 
 ## 1. Executive summary
 
-ctxlane already solves local account selection and vendor-state isolation for Claude Code and Codex. It also contains a substantial but intentionally sealed foundation for automation policy, signed Work Order authorization, caller attestation, lease state, capacity, audit, retention, and profile fencing.
+ctxlane already handles local account selection and keeps Claude Code and Codex vendor state isolated per profile. It also has a large automation foundation that is deliberately sealed off: automation policy, signed Work Order authorization, caller attestation, lease state, capacity, audit, retention, and profile fencing.
 
-This PRD turns that foundation into a supported, controller-neutral production identity boundary.
+This PRD covers turning that foundation into a supported production identity boundary that works with any controller.
 
 The production promise is:
 
 > A coding-agent invocation receives exactly the provider identity authorized for its run and role, for no longer than the approved lease, without exposing provider credentials or provider-home paths to the coding worker or its repository tools.
 
-The first production release is deliberately narrow:
+We are keeping the first production release narrow on purpose:
 
 - Linux only;
 - one owner-controlled host or BYOC worker;
@@ -34,21 +34,21 @@ The first production release is deliberately narrow:
 
 Local profile switching and production workload identity are different security products.
 
-The local tool answers:
+The local tool answers one question:
 
 > Which account should this human command use?
 
-The automation identity plane must answer:
+The automation identity plane has to answer a much harder one:
 
 > Is this exact trusted controller, on this host, authorized by this signed Work Order and current operator policy to run this role under this immutable profile, and can ctxlane keep that authority isolated and fenced for the entire execution?
 
-The repository has already chosen the correct security model: global active context and directory bindings cannot be production authority; repository content cannot widen policy; credentials cannot cross into the tool sandbox; absence, staleness, contradiction, or incomplete recovery fails closed.
+The repository already uses the right security model. Global active context and directory bindings can't act as production authority. Repository content can't widen policy. Credentials can't cross into the tool sandbox. Anything absent, stale, contradictory, or only partly recovered fails closed.
 
-The remaining problem is productization and qualification, not invention of another identity model.
+So we don't need a new identity model. What's left is productizing and qualifying the one we have.
 
 ## 3. Verified repository baseline
 
-The following statements are verified against the repository as of the document date.
+Everything in this section was checked against the repository as of the document date.
 
 ### 3.1 Shipped standalone product
 
@@ -57,23 +57,23 @@ The following statements are verified against the repository as of the document 
 - Static wrapper-managed credentials use the native OS credential store.
 - Known competing selectors are removed before launch.
 - Repository settings that can override the selected route are refused.
-- Ordinary CLI and TUI paths remain independent of automation state except for the intentional per-profile automation fence.
+- Ordinary CLI and TUI paths don't depend on automation state. The one intentional exception is the per-profile automation fence.
 
-This standalone product must remain independently usable throughout implementation.
+The standalone product must stay usable on its own for the whole implementation.
 
 ### 3.2 Implemented automation foundations
 
-- Published strict schemas exist for Work Order authorization, lease acquisition, lease state, readiness, and stable automation errors.
+- Strict schemas are published for Work Order authorization, lease acquisition, lease state, readiness, and stable automation errors.
 - Rust types and tests enforce canonical JSON, Ed25519 signature verification, profile UID binding, policy intersection, TTL limits, refusal semantics, and secret-free public shapes.
-- Sealed authority loading and platform-specific caller evidence exist.
-- Linux-specific peer-process and payload-bound message evidence is wired to an explicitly unqualified local listener checkpoint.
-- A private SQLite lease-store foundation covers durable request/replay records, lifecycle transitions, fencing generations, capacity, audit, recovery gates, and retention.
-- Durable profile fences prevent ordinary profile use while unresolved automation state exists.
-- The current working tree includes schema-v4/service-start work; current compatibility and testing documentation describes schema v4, while legacy schema-v3 migration code remains internal. The implementation must reconcile that version boundary before any release claim.
+- Sealed authority loading and platform-specific caller evidence are in place.
+- Linux peer-process evidence and payload-bound message evidence are wired to a local listener checkpoint that is explicitly unqualified.
+- A private SQLite lease store covers durable request/replay records, lifecycle transitions, fencing generations, capacity, audit, recovery gates, and retention.
+- Durable profile fences block ordinary profile use while unresolved automation state exists.
+- The current working tree includes schema-v4/service-start work. Current compatibility and testing documentation describes schema v4, while legacy schema-v3 migration code remains internal. The implementation must reconcile that version boundary before any release claim.
 
 ### 3.3 Missing production path
 
-The current binary does not expose a production-qualified:
+None of the following is production-qualified in the current binary:
 
 - service startup with a readiness gate;
 - authenticated listener with production controller policy;
@@ -89,25 +89,27 @@ The current binary does not expose a production-qualified:
 
 Runmill's acquisition broker now emits and validates the canonical
 `ctxlane.identity-lease-request/v1`, `ctxlane.identity-lease/v1`, and
-`ctxlane.automation-error/v1` contracts. The request includes the signed Work
-Order authorization and every immutable authority coordinate; the broker also
-rejects duplicate JSON members and capability-free or malformed responses.
+`ctxlane.automation-error/v1` contracts. The request carries the signed Work
+Order authorization and every immutable authority coordinate. The broker also
+rejects duplicate JSON members, and responses that are malformed or carry no
+capability.
 
-The remaining release blockers are deliberately narrower and security-relevant:
+The blockers that remain are narrower, and each one matters for security:
 
-- the generic Unix stream and operator-pinned STDIO adapters remain explicitly
-  development-only/unqualified because they cannot prove the Linux peer,
-  process, cgroup, and per-record credential evidence required by ctxlane;
-- lifecycle renew/close/revoke still require the private authority-bearing
-  channel that carries the execution handle and fencing transition; the
-  capability-free MCP lease view cannot be promoted into that authority;
-- no protected deployment has yet exercised a native `SOCK_SEQPACKET` client,
-  controller policy, provider harness, or crash/restart qualification.
+- The generic Unix stream adapter and the operator-pinned STDIO adapter stay
+  development-only and unqualified. Neither can prove the Linux peer, process,
+  cgroup, and per-record credential evidence that ctxlane requires.
+- Lifecycle renew/close/revoke still need the private authority-bearing
+  channel, because that channel carries the execution handle and the fencing
+  transition. The capability-free MCP lease view can't be promoted into that
+  authority.
+- No protected deployment has exercised a native `SOCK_SEQPACKET` client,
+  controller policy, provider harness, or crash/restart qualification yet.
 
-ctxlane remains the canonical owner of identity wire contracts. Runmill may
-vendor and parity-test those contracts, but must not maintain parallel
-authority protocols or treat the current development adapters as production
-authentication.
+ctxlane stays the canonical owner of the identity wire contracts. Runmill may
+vendor those contracts and parity-test against them. It must not maintain
+parallel authority protocols, and it must not treat the current development
+adapters as production authentication.
 
 ## 4. Product goals
 
@@ -117,27 +119,27 @@ Every automation request names an immutable profile UID and its expected display
 
 ### G2. Authority outside the model
 
-Authority is the intersection of operator policy, authenticated controller identity, signed Work Order authorization, current readiness, runtime isolation evidence, TTL limits, and atomic capacity. No single input can grant authority by itself.
+Authority is the intersection of operator policy, authenticated controller identity, signed Work Order authorization, current readiness, runtime isolation evidence, TTL limits, and atomic capacity. No single input can grant authority on its own.
 
 ### G3. Credential isolation
 
-Provider credentials and provider-home paths remain inside ctxlane's trusted service/harness boundary. Repository tools operate in a credential-free execution environment.
+Provider credentials and provider-home paths stay inside ctxlane's trusted service/harness boundary. Repository tools run in an execution environment with no credentials.
 
 ### G4. Durable fenced leases
 
-Acquisition, renewal, revocation, expiration, closure, and recovery survive controller and service restarts without permitting stale generations to continue.
+Acquisition, renewal, revocation, expiration, closure, and recovery all survive controller and service restarts, and stale generations can't keep running after one.
 
 ### G5. Verifiable, non-secret attribution
 
-Controllers receive enough tamper-evident evidence to show that a trusted launcher bound an authorized lease to a specific workload. The product must not claim general cryptographic process attestation unless deployment-specific attestation actually proves it.
+Controllers get enough tamper-evident evidence to show that a trusted launcher bound an authorized lease to a specific workload. The product must not claim general cryptographic process attestation unless deployment-specific attestation actually proves it.
 
 ### G6. Controller neutrality
 
-Any operator-trusted controller can integrate through the same contracts. Runmill and ASF are reference integrations, not dependencies of the standalone product.
+Any controller the operator trusts can integrate through the same contracts. Runmill and ASF are reference integrations. The standalone product doesn't depend on either.
 
 ### G7. Preserve local usability
 
-Existing local profile, context, binding, login, logout, run, env, doctor, and TUI behavior continues to work without starting the automation service.
+Existing local profile, context, binding, login, logout, run, env, doctor, and TUI behavior keeps working without the automation service running.
 
 ## 5. Non-goals
 
@@ -160,19 +162,19 @@ The first production release will not:
 
 ### Platform operator
 
-Needs to configure profiles, automation eligibility, trusted Work Order signers, trusted controllers, allowed roles/environments/repositories, concurrency, TTL, harnesses, retention export, and emergency revocation.
+Configures profiles, automation eligibility, trusted Work Order signers, trusted controllers, allowed roles/environments/repositories, concurrency, TTL, harnesses, and retention export. Also owns emergency revocation.
 
 ### Trusted controller
 
-Needs to preflight a profile, acquire a lease for one Work Order role, start the fixed harness, renew or terminate authority, and receive non-secret attribution.
+Preflights a profile, acquires a lease for one Work Order role, starts the fixed harness, renews or ends that authority, and gets back non-secret attribution.
 
 ### Security operator
 
-Needs to audit who authorized and used an identity, revoke compromised authority, inspect recovery/quarantine state, and prove that workers did not receive credentials.
+Audits who authorized and used an identity, revokes compromised authority, inspects recovery/quarantine state, and needs to be able to prove that workers never received credentials.
 
 ### Coding worker
 
-Needs a provider session and repository-tool channel but must not receive, inspect, select, or administer the underlying provider identity.
+Needs a provider session and a repository-tool channel. It must not receive, inspect, select, or administer the provider identity behind them.
 
 ## 7. Ownership boundaries
 
@@ -217,20 +219,20 @@ Controller-owned repository tool gateway
   `-- credential-free coding sandbox
 ```
 
-The ctxlane service channel, provider state, authority configuration, and execution channel must be absent from the coding sandbox.
+The coding sandbox must not contain the ctxlane service channel, provider state, authority configuration, or execution channel.
 
 ## 9. Canonical contract strategy
 
 ### 9.1 Schema ownership
 
-ctxlane owns and publishes the canonical JSON Schemas for all identity operations. Rust types, examples, tests, and external consumer fixtures must derive from or prove exact parity with those schemas.
+ctxlane owns and publishes the canonical JSON Schemas for all identity operations. Rust types, examples, tests, and external consumer fixtures must either derive from those schemas or prove exact parity with them.
 
 The release must keep strict schemas and examples for every public operation.
-The current source now publishes the lifecycle parameter, acknowledgement,
+The current source already publishes the lifecycle parameter, acknowledgement,
 capability-free view, and receipt shapes listed below. It also publishes
-versioned private Linux lifecycle request/response and fixed-fake execution
-request/result envelopes; protected transport/termination paths and production
-qualification remain open:
+versioned private Linux lifecycle request/response envelopes and fixed-fake
+execution request/result envelopes. The protected transport and termination
+paths, and production qualification, are still open:
 
 - profile list;
 - profile readiness;
@@ -248,16 +250,16 @@ qualification remain open:
 
 - Unknown required fields and unknown major versions fail closed.
 - Adding optional fields requires explicit compatibility tests.
-- Authority-bearing semantic changes require a new schema version.
+- Any change to authority-bearing semantics requires a new schema version.
 - Canonical digests use RFC 8785/JCS and tagged lowercase SHA-256.
-- Timestamp, integer, enum, and nullable-field behavior remains normative and tested.
+- Timestamp, integer, enum, and nullable-field behavior stays normative and tested.
 - Every release archive contains schemas, examples, signing vectors, and a machine-readable manifest of their digests.
 - Runmill pins an exact supported contract version and validates ctxlane fixtures in its CI.
-- ctxlane validates at least one generated consumer fixture from Runmill in a separate compatibility job without importing Runmill as a runtime dependency.
+- ctxlane validates at least one generated consumer fixture from Runmill in a separate compatibility job, without importing Runmill as a runtime dependency.
 
 ### 9.3 Work Order binding
 
-The lease request continues to include a detached, canonical Ed25519 Work Order authorization. It must bind:
+The lease request still includes a detached, canonical Ed25519 Work Order authorization. It must bind:
 
 - client request ID;
 - tenant, Work Order, run, and attempt;
@@ -268,7 +270,7 @@ The lease request continues to include a detached, canonical Ed25519 Work Order 
 - validity interval;
 - maximum TTL and session lifetime.
 
-ASF may issue this authorization as part of its Work Order. A standalone controller may use another operator-approved signer. ctxlane never receives the signing private key.
+ASF may issue this authorization as part of its Work Order. A standalone controller may use a different signer, as long as the operator has approved it. ctxlane never receives the signing private key.
 
 ## 10. Functional requirements
 
@@ -286,7 +288,7 @@ Provide an explicit operator surface for:
 - emergency revocation;
 - exporting non-secret audit events.
 
-No MCP tool or repository-visible process may call a policy mutation operation. Operator changes must use local owner authority and generate immutable audit records.
+No MCP tool or repository-visible process may call a policy mutation operation. Operator changes must go through local owner authority and must produce immutable audit records.
 
 ### CTX-PROD-002: Explicit service lifecycle
 
@@ -299,7 +301,7 @@ ctxlane automation service stop
 ctxlane automation doctor --production --json
 ```
 
-Final command names may change, but ordinary `ctxlane run` and the TUI must never auto-start or auto-discover this service.
+The final command names may change. Whatever they end up being, ordinary `ctxlane run` and the TUI must never auto-start or auto-discover this service.
 
 Startup must:
 
@@ -314,7 +316,7 @@ Startup must:
 
 ### CTX-PROD-003: Authenticated local controller channel
 
-The production listener must compose the existing Linux peer and payload-bound evidence into message-scoped authentication.
+The production listener must combine the existing Linux peer evidence and payload-bound evidence into authentication that is scoped to each message.
 
 Required properties:
 
@@ -332,9 +334,9 @@ Required properties:
 
 The service must expose non-secret profile listing, readiness, and resolution to authenticated controllers.
 
-Readiness must distinguish configuration validity from runtime eligibility and include the eight existing checks. Acquisition and launch must re-evaluate current evidence; a cached `ready: true` response is never authority.
+Readiness must report configuration validity separately from runtime eligibility, and must include the eight existing checks. Acquisition and launch must re-evaluate current evidence. A cached `ready: true` response is never authority.
 
-The service must support an optional equality precondition on the effective policy digest. A mismatch produces the existing stable refusal and no authority.
+The service must support an optional equality precondition on the effective policy digest. On a mismatch it returns the existing stable refusal and grants no authority.
 
 ### CTX-PROD-005: Idempotent lease acquisition
 
@@ -351,25 +353,25 @@ Acquisition must:
 9. persist the exact request, result, policy digest, audit event, and lease generation;
 10. return either the exact prior result, a terminal refusal, or an active lease.
 
-An identical replay must return the identical public result. Changed semantics, caller, host, or authority binding under the same request ID must return an opaque idempotency conflict.
+An identical replay must return the identical public result. If the semantics, caller, host, or authority binding change under the same request ID, the service must return an opaque idempotency conflict.
 
 ### CTX-PROD-006: Fenced lifecycle
 
-Implement supported inspect, renew, close, revoke, expire, and error transitions using the published contracts.
+Implement the supported inspect, renew, close, revoke, expire, and error transitions using the published contracts.
 
-- Renewal persists a higher generation before it can be used.
+- Renewal persists a higher generation before that generation can be used.
 - A running harness must acknowledge the exact new generation over its authenticated execution channel.
 - A stale generation cannot launch, reconnect, or perform a privileged provider operation.
-- Missed renewal acknowledgement revokes authority and initiates bounded harness termination.
-- Service restart enters recovery and cannot issue new authority until every prior generation is reconciled.
+- If a renewal acknowledgement is missed, authority is revoked and bounded harness termination starts.
+- On service restart the service enters recovery. It cannot issue new authority until every prior generation is reconciled.
 - Terminal cleanup releases capacity only after process termination and provider-state cleanup are proven.
-- Ambiguous cleanup produces quarantine/recovery-required state rather than reuse.
+- Ambiguous cleanup leaves the lease in quarantine/recovery-required state. It is never reused.
 
 ### CTX-PROD-007: Fixed provider harness
 
-Implement a fixed structured provider harness selected exclusively from operator policy.
+Implement a fixed, structured provider harness. Operator policy is the only thing that selects it.
 
-The execution-start request may contain only bounded structured fields required by an approved harness template. It must not accept:
+The execution-start request may contain only the bounded structured fields that an approved harness template needs. It must not accept:
 
 - an arbitrary executable;
 - a shell command;
@@ -378,7 +380,7 @@ The execution-start request may contain only bounded structured fields required 
 - credential references;
 - provider-home paths.
 
-The service resolves credentials internally, creates or assigns isolated mutable provider state, starts the approved harness, and returns only an opaque execution-session reference plus non-secret attribution.
+The service resolves credentials internally, creates or assigns isolated mutable provider state, and starts the approved harness. It returns only an opaque execution-session reference plus non-secret attribution.
 
 The harness must:
 
@@ -390,11 +392,11 @@ The harness must:
 - support deterministic cancellation;
 - never expose model-provider secrets through environment, arguments, files, logs, errors, tool requests, or portable evidence.
 
-Direct CLI execution with copied credentials remains development-only and cannot satisfy production isolation.
+Running the vendor CLI directly with copied credentials stays development-only. It cannot satisfy production isolation.
 
 ### CTX-PROD-008: Identity attribution receipt
 
-For each harness session, produce a non-secret, canonical attribution receipt that binds:
+For each harness session, produce a canonical, non-secret attribution receipt that binds:
 
 - tenant, Work Order, run, attempt, and role;
 - profile UID and display reference;
@@ -408,15 +410,15 @@ For each harness session, produce a non-secret, canonical attribution receipt th
 - terminal disposition and stable reason;
 - digest references to relevant audit events.
 
-The receipt must contain neither the lease capability nor the execution handle. It may be signed by a deployment-specific evidence signer, but the product language must remain:
+The receipt must not contain the lease capability or the execution handle. A deployment-specific evidence signer may sign it, but the product language must stay at:
 
 > Tamper-evident evidence that the trusted ctxlane launcher bound authorized identity to a workload.
 
-It must not claim hardware-backed attestation unless that deployment actually supplies it.
+It must not claim hardware-backed attestation unless the deployment actually supplies it.
 
 ### CTX-PROD-009: MCP adapter
 
-Provide a local STDIO MCP adapter as an optional translation layer. It must connect to the authenticated service and cannot become an authority source.
+Provide a local STDIO MCP adapter as an optional translation layer. It must connect to the authenticated service, and it cannot become a source of authority itself.
 
 Trusted-controller tools may include:
 
@@ -430,7 +432,7 @@ Trusted-controller tools may include:
 - `ctxlane_close_identity_lease`;
 - `ctxlane_health`.
 
-The privileged MCP server must never be present in the coding worker's tool configuration. No MCP response may include credentials, credential paths, vendor-home paths, raw authority-file content, signing material, or unrestricted execution fields.
+The privileged MCP server must never appear in the coding worker's tool configuration. No MCP response may include credentials, credential paths, vendor-home paths, raw authority-file content, signing material, or unrestricted execution fields.
 
 ### CTX-PROD-010: Audit, retention, and export
 
@@ -443,7 +445,7 @@ The privileged MCP server must never be present in the coding worker's tool conf
 
 ### CTX-PROD-011: Health and readiness
 
-Health must separate:
+Health must report each of these separately:
 
 - process liveness;
 - store availability;
@@ -455,13 +457,13 @@ Health must separate:
 - capacity;
 - audit/export health.
 
-An empty workload queue is not production readiness. `ready` must be false when any required production authority or isolation gate is absent.
+An empty workload queue does not mean the service is production-ready. `ready` must be false whenever any required production authority or isolation gate is missing.
 
 ## 11. Security requirements
 
 ### Secret boundary
 
-Tests must prove provider credentials are absent from:
+Tests must prove that provider credentials are absent from:
 
 - worker environment and arguments;
 - repository workspace;
@@ -475,7 +477,7 @@ Tests must prove provider credentials are absent from:
 
 ### Sandbox denial proof
 
-For every production deployment, plant unique canary values or files representing:
+For every production deployment, plant unique canary values or files that stand in for:
 
 - provider credentials;
 - ctxlane service socket;
@@ -484,15 +486,15 @@ For every production deployment, plant unique canary values or files representin
 - operator policy and trust roots;
 - another lease's mutable state.
 
-The test must prove the trusted harness can access only what it needs and the coding/tool sandbox is denied all protected assets.
+The test must prove two things: the trusted harness can reach only what it needs, and the coding/tool sandbox is denied every protected asset.
 
 ### Residual trust statement
 
-Documentation must state what is and is not covered by process evidence, including dynamic loaders/libraries, ptrace, in-memory mutation, kernel compromise, privileged host operators, and unusual filesystem semantics.
+The documentation must say what process evidence does and does not cover. That includes dynamic loaders/libraries, ptrace, in-memory mutation, kernel compromise, privileged host operators, and unusual filesystem semantics.
 
 ## 12. Recovery and failure semantics
 
-Every external or process effect follows durable intent -> attempt -> observation -> reconciliation.
+Every external or process effect goes through the same sequence: durable intent -> attempt -> observation -> reconciliation.
 
 Required injected failures include:
 
@@ -512,7 +514,7 @@ Required injected failures include:
 - clock rollback and large forward jump;
 - socket replacement, executable replacement, caller spoof, cgroup mismatch, signature tamper, and stale generation.
 
-Each case must end in exactly one of:
+Each case must end in exactly one of these states:
 
 - a safely active exact generation;
 - a terminal cleaned lease;
@@ -520,7 +522,7 @@ Each case must end in exactly one of:
 
 ## 13. Observability
 
-Export body-free metrics and traces for:
+Export metrics and traces, without request or response bodies, for:
 
 - acquisition/renewal/closure latency;
 - refusal counts by stable code;
@@ -533,7 +535,7 @@ Export body-free metrics and traces for:
 - audit export lag;
 - policy and trust-root version digests.
 
-Do not export profiles, principals, repositories, prompts, model output, credentials, lease capabilities, or execution handles as metric labels.
+Never use profiles, principals, repositories, prompts, model output, credentials, lease capabilities, or execution handles as metric labels.
 
 ## 14. Qualification plan
 
@@ -543,7 +545,7 @@ Do not export profiles, principals, repositories, prompts, model output, credent
 - Keep schema-v4 documentation and migrations aligned across the service,
   recovery, and process-journal records.
 - Keep internal mappings explicitly behind the published ctxlane v1 wire
-  projection; do not introduce another externally visible lease protocol.
+  projection. Don't introduce another externally visible lease protocol.
 - Continue ctxlane/Runmill cross-repository fixture validation, including the
   exact acquisition projection and the public lifecycle shapes. Keep the
   private authority-bearing lifecycle boundary separate until its transport
@@ -552,20 +554,22 @@ Do not export profiles, principals, repositories, prompts, model output, credent
 
 ### Stage B: Service and lifecycle
 
-- Complete the wiring of authority, authenticated message evidence,
-  policy/readiness, store, profile fences, and lifecycle into one private
-  service. The current service has an unqualified authenticated acquisition,
-  inspection, and readiness projection boundary plus an operator-owned
-  activation-resolver seam. Private Linux lifecycle mutation is journal-wired
-  behind the authenticated channel, while public MCP lifecycle remains
-  refusal-only; provider execution remains unqualified and the default runtime
-  refuses without a resolver/provider qualification.
+- Finish wiring authority, authenticated message evidence, policy/readiness,
+  store, profile fences, and lifecycle into one private service. Where things
+  stand today:
+  - The service has an unqualified authenticated boundary for acquisition,
+    inspection, and readiness projection, plus an operator-owned
+    activation-resolver seam.
+  - Private Linux lifecycle mutation is journal-wired behind the authenticated
+    channel. Public MCP lifecycle is still refusal-only.
+  - Provider execution is still unqualified, and the default runtime refuses
+    without a resolver/provider qualification.
 - Ship operator and health surfaces.
 - Prove multi-controller isolation and complete recovery with a fake harness.
 
 ### Stage C: Trusted harness
 
-- Implement the fixed structured fake-provider harness first.
+- Build the fixed structured fake-provider harness first.
 - Prove credential-free tool execution and generation fencing.
 - Add native Claude and Codex harness adapters behind separate qualification flags.
 
@@ -619,7 +623,7 @@ Initial qualification metrics:
 - cross-contract fixtures passing: **100%**;
 - attribution receipts independently validated: **100%**.
 
-Operational metrics should additionally report acquisition latency, renewal failure rate, recovery time, explicit refusal rate, capacity saturation, and external audit-export lag.
+Operational metrics should also report acquisition latency, renewal failure rate, recovery time, explicit refusal rate, capacity saturation, and external audit-export lag.
 
 ## 17. Risks and mitigations
 
@@ -635,7 +639,7 @@ Operational metrics should additionally report acquisition latency, renewal fail
 
 ## 18. Release claim
 
-Before every acceptance criterion and external qualification gate passes, documentation must say:
+Until every acceptance criterion and external qualification gate passes, the documentation must say:
 
 > ctxlane provides production-oriented automation identity contracts and tested foundations; the production automation service is not yet qualified.
 
@@ -657,4 +661,4 @@ Do not claim universal cryptographic process identity, deterministic model repla
 6. ASF enables dispatch only after Runmill health proves the exact ctxlane contract and attempt-scoped readiness.
 7. The three repositories run one shared failure-injection qualification campaign.
 
-ctxlane's production release does not depend on ASF product adoption. The integration is evidence that the controller-neutral identity boundary works under a demanding real consumer.
+ctxlane's production release does not depend on ASF product adoption. The integration is there to show that the controller-neutral identity boundary holds up under a demanding real consumer.

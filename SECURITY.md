@@ -2,33 +2,33 @@
 
 ## Supported versions
 
-Before the first stable release, security fixes are made on the latest `0.2.x` line only. Upgrade to the newest patch release before reporting a problem that may already be fixed.
+Until the first stable release, security fixes land only on the latest `0.2.x` line. Before you report a problem, upgrade to the newest patch release in case it's already fixed.
 
 | Version | Supported |
 | --- | --- |
 | latest `0.2.x` | yes |
 | `aictx` `0.1.x` and older builds | no |
 
-No deployment should treat the current implementation as qualified for its OS, native keyring, and vendor versions without completing the checks in [docs/compatibility.md](docs/compatibility.md).
+Don't treat the current implementation as qualified for a deployment's OS, native keyring, and vendor versions until you've completed the checks in [docs/compatibility.md](docs/compatibility.md).
 
 ## Reporting a vulnerability
 
-Do not open a public issue for a suspected vulnerability or include real credentials, vendor state, personal account identifiers, keyring references, or identity-provider details in a report.
+Don't open a public issue for a suspected vulnerability. Don't put real credentials, vendor state, personal account identifiers, keyring references, or identity-provider details in a report either.
 
-After publication, use the repository's **Security → Report a vulnerability** private-advisory flow. Maintainers must enable private vulnerability reporting before the first public release.
+Once the project is published, use the repository's **Security → Report a vulnerability** private-advisory flow. Maintainers must enable private vulnerability reporting before the first public release.
 
-If that private channel is unavailable, do not post exploit details publicly. Contact the repository owner through a private channel shown by the published project and request a secure reporting route.
+If that private channel isn't available, still don't post exploit details publicly. Contact the repository owner through a private channel listed by the published project and ask for a secure way to report.
 
 Include only sanitized evidence:
 
-- affected `ctxlane` version/commit and operating system;
-- vendor CLI name/version, without account output;
+- the affected `ctxlane` version/commit and operating system;
+- the vendor CLI name/version, without account output;
 - the security invariant that failed;
-- minimal reproduction using fake credentials and, preferably, fake vendor executables;
-- expected impact and whether the issue is already public;
-- any suggested mitigation.
+- a minimal reproduction using fake credentials and, ideally, fake vendor executables;
+- the expected impact, and whether the issue is already public;
+- any mitigation you'd suggest.
 
-Maintainers should acknowledge a complete report within seven calendar days, coordinate remediation and disclosure privately, and credit the reporter if requested. This is a response target, not a paid bug-bounty promise.
+Maintainers should acknowledge a complete report within seven calendar days, coordinate the fix and disclosure privately, and credit the reporter if asked. This is a response target. It is not a paid bug-bounty promise.
 
 ## High-priority issue classes
 
@@ -42,16 +42,16 @@ Maintainers should acknowledge a complete report within seven calendar days, coo
 
 ## Handling accidentally disclosed credentials
 
-Treat any real credential included in an issue, log, screenshot, artifact, or test as compromised:
+If a real credential ends up in an issue, log, screenshot, artifact, or test, treat it as compromised:
 
 1. revoke or rotate it at the vendor or identity provider;
-2. remove public artifacts where possible, while assuming copies exist;
+2. remove public artifacts where you can, but assume copies exist;
 3. inspect account/audit logs and runner history;
-4. replace affected local vendor state;
+4. replace the affected local vendor state;
 5. report the product defect with a synthetic reproduction.
 
-`ctxlane logout` is local cleanup and is not sufficient remote revocation.
+`ctxlane logout` is local cleanup. It is not enough to revoke the credential remotely.
 
 ## Release security
 
-The release workflow produces archives, SHA-256 checksums, keyless Sigstore bundles, a CycloneDX JSON SBOM, and GitHub build provenance. Verify the checksum, Sigstore identity/issuer, and provenance before installation. These controls do not imply native Authenticode/Apple code signing or macOS notarization; consumers must not assume either until separately implemented and documented.
+The release workflow produces archives, SHA-256 checksums, keyless Sigstore bundles, a CycloneDX JSON SBOM, and GitHub build provenance. Verify the checksum, the Sigstore identity/issuer, and the provenance before you install. None of this implies native Authenticode/Apple code signing or macOS notarization. Don't assume either one exists until it's separately implemented and documented.

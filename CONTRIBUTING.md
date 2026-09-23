@@ -1,12 +1,12 @@
 # Contributing
 
-Contributions are welcome when they preserve the small security boundary: `ctxlane` selects and isolates credentials for official vendor CLIs; it is not an alternate API or OAuth client.
+Contributions are welcome, as long as they keep the security boundary small. `ctxlane` selects and isolates credentials for the official vendor CLIs. It is not an alternate API or OAuth client.
 
-Security vulnerabilities belong in the private process described by [SECURITY.md](SECURITY.md), not a public issue or pull request.
+Please report security vulnerabilities through the private process in [SECURITY.md](SECURITY.md), not in a public issue or pull request.
 
 ## Development setup
 
-Install Rust 1.89 or newer. The checked-in toolchain file selects the repository's development toolchain.
+Install Rust 1.89 or newer. The checked-in toolchain file picks the repository's development toolchain for you.
 
 From a source checkout:
 
@@ -15,13 +15,13 @@ cargo build --locked
 cargo test --all-targets --all-features --locked
 ```
 
-Tests must not depend on real Claude/Codex accounts, keyrings, tokens, network access, or personal home-directory state. Use `tempfile`, `--root`, and explicit fake-vendor executable flags.
+Tests must not depend on real Claude/Codex accounts, keyrings, tokens, network access, or anything in your personal home directory. Use `tempfile`, `--root`, and the explicit fake-vendor executable flags instead.
 
-Read [Testing](docs/testing.md) before changing a process, credential, terminal, or platform boundary. It explains the automated layers and the separate deployment-qualification process.
+If you're changing a process, credential, terminal, or platform boundary, read [Testing](docs/testing.md) first. It explains the automated test layers and the separate deployment-qualification process.
 
 ## Required checks
 
-Run before submitting:
+Run these before you submit:
 
 ```bash
 cargo fmt --all -- --check
@@ -30,15 +30,15 @@ cargo test --all-targets --all-features --locked
 cargo test --doc --locked
 ```
 
-If installed, also run:
+If you have `cargo deny` installed, run it too:
 
 ```bash
 cargo deny --all-features --locked check
 ```
 
-CI repeats these checks across the declared matrix and also runs dependency-policy, full-history secret scans, and coverage floors of 75% regions, 60% functions, and 70% lines. A lockfile change should be intentional and reviewed. Do not weaken a security or coverage gate without explaining the reason and reviewing the affected evidence.
+CI repeats these checks across the declared matrix. It also runs dependency-policy checks, full-history secret scans, and coverage floors of 75% regions, 60% functions, and 70% lines. Lockfile changes should be intentional and reviewed. If you need to weaken a security or coverage gate, explain why and review the evidence it affects.
 
-Useful focused commands are:
+These focused commands are handy while you work:
 
 ```bash
 cargo test --locked --test cli_workflow
@@ -48,11 +48,11 @@ cargo test --locked --features test-fixtures --test native_vendor_contract
 cargo test --locked --test tui_pty
 ```
 
-The native fake-vendor suite is the offline process-level E2E layer. It proves local wrapper contracts, not live provider compatibility. The Unix runner suite is disabled on Windows; a zero-test result there is not Windows evidence.
+The native fake-vendor suite is the offline, process-level E2E layer. It proves local wrapper contracts, not live provider compatibility. The Unix runner suite is disabled on Windows, so a zero-test result there tells you nothing about Windows.
 
 ## Change design
 
-Prefer a narrow adapter around a documented official vendor contract. A proposal needs an explicit threat analysis before adding any of the following:
+Prefer a narrow adapter around a documented, official vendor contract. Before adding any of the following, a proposal needs an explicit threat analysis:
 
 - a provider or credential storage mechanism;
 - OAuth, WIF, or credential-cache parsing;
@@ -62,11 +62,11 @@ Prefer a narrow adapter around a documented official vendor contract. A proposal
 - remote services, telemetry, self-update, or credential synchronization;
 - unsafe Rust.
 
-Do not add fallbacks that silently switch authentication modes, endpoints, accounts, or billing domains. Do not accept credentials in ordinary arguments. Do not use a shell to compose vendor commands. Do not inspect undocumented token internals just to improve display output.
+A few hard rules. Don't add fallbacks that silently switch authentication modes, endpoints, accounts, or billing domains. Don't accept credentials in ordinary arguments. Don't use a shell to compose vendor commands. And don't inspect undocumented token internals just to make display output nicer.
 
 ## Testing expectations
 
-Security-sensitive changes should include the failure case as well as the happy path. Depending on scope, cover:
+Security-sensitive changes should test the failure case, not only the happy path. Depending on scope, cover:
 
 - hostile argument preservation;
 - environment sanitization and selected-secret isolation;
@@ -78,27 +78,27 @@ Security-sensitive changes should include the failure case as well as the happy 
 - vendor nonzero exit and signal propagation;
 - non-interactive and untrusted-CI refusal.
 
-Choose the lowest test layer that proves the rule. Add a CLI, fake-vendor, or PTY test when the public process boundary is part of the behavior. Platform-gated behavior needs a native job on that platform; compilation alone cannot prove ACL, terminal, or process semantics.
+Pick the lowest test layer that proves the rule. When the public process boundary is part of the behavior, add a CLI, fake-vendor, or PTY test. Platform-gated behavior needs a native job on that platform, because compiling alone can't prove ACL, terminal, or process semantics.
 
-Real-vendor validation is manual or private and must use a disposable test account or organizational test workspace. The public suite does not test live Claude/Codex login, remote WIF exchange, billing attribution, native OS-keyring prompts, Windows deployment behavior, Authenticode, Apple signing, or macOS notarization. Record versions and results in the approved private evidence system without committing account output or state. Never add real credentials to fixtures.
+Validation against real vendors is manual or private, and it must use a disposable test account or an organizational test workspace. The public suite doesn't test live Claude/Codex login, remote WIF exchange, billing attribution, native OS-keyring prompts, Windows deployment behavior, Authenticode, Apple signing, or macOS notarization. Record versions and results in the approved private evidence system, and don't commit account output or state. Never put real credentials in fixtures.
 
-Coverage measures executed code, not security or compatibility. Do not lower a coverage number by excluding hard modules, and do not add shallow assertions only to raise it. When reporting coverage, include the revision, host, toolchain, exact command, and region/function/line values.
+Coverage measures which code ran. It says nothing about security or compatibility. Don't lower a coverage number by excluding hard modules, and don't add shallow assertions just to push it up. When you report coverage, include the revision, host, toolchain, exact command, and the region/function/line values.
 
 ## Documentation and compatibility
 
-Update the command/configuration docs and changelog with behavior changes. Do not claim an OS, vendor flow, keyring mode, signing mechanism, or release channel is tested unless evidence exists. Put deployment-specific results in qualification evidence; do not guess vendor version ranges.
+When behavior changes, update the command/configuration docs and the changelog. Don't claim an OS, vendor flow, keyring mode, signing mechanism, or release channel is tested unless the evidence exists. Deployment-specific results belong in qualification evidence, and please don't guess vendor version ranges.
 
-Schema changes require a migration/downgrade plan and an update to `SCHEMA_VERSION`. A release must not silently reinterpret older metadata.
+Schema changes need a migration/downgrade plan and an update to `SCHEMA_VERSION`. A release must never silently reinterpret older metadata.
 
 ## Pull requests
 
-Keep changes focused. Explain:
+Keep changes focused. In the description, explain:
 
-- the problem and intended behavior;
-- security/trust-boundary impact;
-- tests performed, including OS limitations;
-- automated layer and any private qualification that must be repeated;
+- the problem and the intended behavior;
+- the security/trust-boundary impact;
+- the tests you ran, including OS limitations;
+- the automated layer, and any private qualification that has to be repeated;
 - documentation or migration impact;
-- any vendor contract relied upon.
+- any vendor contract you rely on.
 
 By submitting a contribution, you agree that it may be distributed under the Apache License 2.0.

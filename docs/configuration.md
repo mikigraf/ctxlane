@@ -1,16 +1,16 @@
 # Configuration
 
-`ctxlane` keeps versioned metadata, mutable selection state, vendor state, and credentials separate.
+`ctxlane` keeps four things apart: versioned metadata, mutable selection state, vendor state, and credentials.
 
 ## Location discovery
 
-By default, platform application directories are discovered for the `dev.Cloudsail.ctxlane` application identity. Exact paths therefore follow the operating system and user environment rather than being hard-coded.
+By default, `ctxlane` uses the platform's standard application directories for the `dev.Cloudsail.ctxlane` application identity. The exact paths depend on your operating system and user environment; none of them are hard-coded.
 
-The v0.1 application identity uses different platform directories. `ctxlane` never imports those directories during ordinary startup. Use the explicit commands in [Migration from v0.1](migration-from-v0.1.md), or `ctxlane init --fresh` to create an unrelated target store.
+The v0.1 application identity used different platform directories, and `ctxlane` never imports them during ordinary startup. To bring that data over, use the explicit commands in [Migration from v0.1](migration-from-v0.1.md). To start clean instead, run `ctxlane init --fresh` to create an unrelated target store.
 
-The global `--root <ABSOLUTE_PATH>` option relocates the complete layout under `config/`, `data/`, and `state/`. It is useful for isolated tests and ephemeral automation. Repository-local roots are rejected; keep the directory in user-owned or runner-temporary storage and never commit its metadata. A command-line option is used deliberately because inherited environment is not a trusted control plane.
+The global `--root <ABSOLUTE_PATH>` option moves the whole layout under `config/`, `data/`, and `state/` in that directory. This is handy for isolated tests and short-lived automation. Roots inside a repository are rejected. Put the directory in user-owned or runner-temporary storage, and never commit its metadata. This is a command-line option on purpose: we don't treat inherited environment variables as a trusted way to control `ctxlane`.
 
-On Unix, directories must be owned by the current user and inaccessible to group/other users (mode `0700`); sensitive files must be regular, non-symlink files owned by the current user with mode `0600` or stricter. Symlinked or writable ancestor chains are rejected, and missing sensitive directories are created one component at a time. Writes are atomic and coordinated by per-file locks plus a cross-file `state/metadata.lock`. Windows relies on user-profile storage and platform ACL semantics; validate them in the target environment.
+On Unix, directories must belong to the current user and be closed to group and other users (mode `0700`). Sensitive files must be regular files, not symlinks, owned by the current user, with mode `0600` or stricter. A parent chain that contains a symlink or a writable ancestor is rejected. Missing sensitive directories are created one path component at a time. Writes are atomic, and they're coordinated by per-file locks plus a cross-file `state/metadata.lock`. On Windows, `ctxlane` relies on user-profile storage and the platform's ACL semantics, so check those in your target environment.
 
 ## Metadata and state
 
@@ -23,19 +23,25 @@ On Unix, directories must be owned by the current user and inaccessible to group
 - retired profile UIDs that must not be reused;
 - contexts and canonical directory bindings.
 
-`state.toml` uses its own schema and contains the active context. `ctxlane use` changes this file only.
+`state.toml` has its own schema and holds the active context. `ctxlane use` changes only this file.
 
-Unknown fields are rejected. The current configuration schema is version `2`; the mutable-state schema remains version `1`. A coordinated normal metadata load or update upgrades a valid version-1 `config.toml` in place, generating one installation UID, deriving stable profile UIDs from that installation UID, the provider, and each immutable managed state leaf identity, and adding `eligible = false` automation policies. Diagnostic-only reads may validate an in-memory projection without writing it. Other configuration versions are refused. This internal schema upgrade is separate from the explicit v0.1 application-store migration described above.
+Unknown fields are rejected. The configuration schema is currently version `2`, and the mutable-state schema is still version `1`. When a coordinated normal metadata load or update finds a valid version-1 `config.toml`, it upgrades the file in place. The upgrade does three things:
 
-The installation UID identifies this metadata store and must not be edited or copied to make another installation. Each profile UID identifies one profile lifecycle independently of its renameable `claude:name` or `codex:name` key. These identifiers are non-secret, but changing or reusing them breaks lifecycle identity.
+- generates one installation UID;
+- derives stable profile UIDs from that installation UID, the provider, and each immutable managed state leaf identity;
+- adds `eligible = false` automation policies.
 
-The normal CLI, terminal dashboard, and local account-switching paths remain standalone. They neither start nor require an automation service, controller, MCP server, ASF, or Runmill.
+Reads that are only for diagnostics may validate an in-memory projection without writing it. Any other configuration version is refused. This internal schema upgrade has nothing to do with the explicit v0.1 application-store migration described above.
 
-The no-subcommand terminal dashboard reads the same validated `config.toml` and `state.toml`. Moving through its lists does not write metadata, access the OS keyring, or contact a vendor. Activating a context updates `state.toml` through the same metadata lock and fresh billing-policy check used by `ctxlane use`.
+The installation UID identifies this metadata store. Don't edit it, and don't copy it to make another installation. Each profile UID identifies one profile's lifecycle, separately from its renameable `claude:name` or `codex:name` key. These identifiers aren't secret, but changing or reusing them breaks lifecycle identity.
 
-Dashboard Add, Edit, Rename, and Remove forms write through the normal metadata locks and validation. They are metadata-only: they never read or delete an OS-keyring credential and never start Claude Code or Codex. Authentication and vendor work remain in `ctxlane login`, `ctxlane logout`, and `ctxlane run`.
+The normal CLI, the terminal dashboard, and local account switching all stand on their own. They don't start or need an automation service, controller, MCP server, ASF, or Runmill.
 
-An illustrative generated configuration is shown below. Paths are absolute in a real file and should be managed through CLI commands whenever possible.
+The terminal dashboard (plain `ctxlane` with no subcommand) reads the same validated `config.toml` and `state.toml`. Moving around its lists doesn't write metadata, touch the OS keyring, or contact a vendor. Activating a context updates `state.toml` through the same metadata lock and the same fresh billing-policy check that `ctxlane use` goes through.
+
+The dashboard's Add, Edit, Rename, and Remove forms write through the normal metadata locks and validation. They only change metadata. They never read or delete an OS-keyring credential, and they never start Claude Code or Codex. Authentication and vendor work stay in `ctxlane login`, `ctxlane logout`, and `ctxlane run`.
+
+Here's an example of a generated configuration. In a real file the paths are absolute. Manage them through CLI commands whenever you can.
 
 ```toml
 version = 2
@@ -103,24 +109,24 @@ path = "/home/example/src/personal"
 context = "personal"
 ```
 
-Do not paste this example wholesale: provider/auth/billing combinations, state paths, references, and context links are validated together.
+Don't paste this example in as-is. Provider/auth/billing combinations, state paths, references, and context links are all validated together, so they have to agree with each other.
 
 ## Settings
 
-- `require_billing_confirmation_on_change`: when `true`, changing any exact provider-profile selection requires terminal confirmation or `ctxlane use --yes`, including two profiles with the same billing domain. The legacy setting name is retained when a version-1 configuration is upgraded.
-- `show_run_banner`: prints the selected context/profile/auth/billing/source before a run unless global `--quiet` is used.
-- `telemetry`: must remain `false`. Telemetry is not implemented and validation rejects `true`.
+- `require_billing_confirmation_on_change`: when `true`, changing any exact provider-profile selection needs confirmation at the terminal or `ctxlane use --yes`. That applies even when both profiles share a billing domain. The setting keeps its legacy name when a version-1 configuration is upgraded.
+- `show_run_banner`: prints the selected context/profile/auth/billing/source before a run, unless you pass the global `--quiet`.
+- `telemetry`: must stay `false`. There is no telemetry implementation, and validation rejects `true`.
 
 ## Executables and overrides
 
-Fresh initialization attempts to anchor discovered `claude` and `codex` executables to absolute paths. Configuration accepts an absolute path or a bare executable name. Any executable that resolves inside the current repository is rejected at run time, as is an executable that resolves back to `ctxlane`.
+On a fresh initialization, `ctxlane` tries to pin the `claude` and `codex` executables it finds to absolute paths. The configuration accepts either an absolute path or a bare executable name. At run time, any executable that resolves to somewhere inside the current repository is rejected, and so is one that resolves back to `ctxlane` itself.
 
-The following explicit global command-line overrides are available and must be absolute:
+You can override them for a single command with these global options. Both take an absolute path:
 
 - `--claude-bin <ABSOLUTE_PATH>`
 - `--codex-bin <ABSOLUTE_PATH>`
 
-No environment-variable executable override is supported. Overrides must resolve to regular trusted executables outside the current Git worktree, with a trusted owner and non-writable ancestor chain on Unix. The child `PATH` is filtered to absolute, existing, trusted directories outside the current repository so an `/usr/bin/env` shebang cannot select a repository-local interpreter. Run `ctxlane doctor` after upgrades or path changes.
+There's no environment variable for overriding executables. An override has to resolve to a regular, trusted executable outside the current Git worktree. On Unix it also needs a trusted owner and an ancestor chain that isn't writable. The child's `PATH` is filtered down to absolute, existing, trusted directories outside the current repository. That stops an `/usr/bin/env` shebang from picking up an interpreter that lives in the repository. Run `ctxlane doctor` after upgrades or path changes.
 
 ## OS keyring
 
@@ -128,29 +134,29 @@ No environment-variable executable override is supported. Overrides must resolve
 ctxlane init --guided
 ```
 
-Guided setup requires terminal input and output. It initializes the layout, creates or reuses the compatible `claude:personal` subscription-token profile, runs official `claude setup-token`, and stores the pasted token in the native OS keyring. It does not create or modify a context. An existing wrapper-held credential is replaced only after confirmation; this local replacement does not revoke the prior remote token. Use the separate `init`, `profile add`, and `login` commands for other authentication modes or profile names.
+Guided setup needs terminal input and output. It initializes the layout, creates the `claude:personal` subscription-token profile (or reuses it if it's compatible), runs the official `claude setup-token`, and stores the pasted token in the native OS keyring. It doesn't create or change a context. If a wrapper-held credential already exists, it's replaced only after you confirm, and that local replacement doesn't revoke the old remote token. For other authentication modes or profile names, use the separate `init`, `profile add`, and `login` commands.
 
-With no explicit reference, a profile gets a generation-specific `keyring://ctxlane/...` account. Recreating a removed profile therefore cannot silently reconnect to an old wrapper-held secret. Explicit migration preserves existing `keyring://aictx/...` references so they continue to address the same OS-keyring item; it never reads or copies the secret value. Login writes through the native keyring library. Because native stores may display unlock or consent UI, keyring reads and writes fail closed in `--non-interactive` mode.
+If you don't give an explicit reference, the profile gets a `keyring://ctxlane/...` account that is specific to its generation. That way, recreating a removed profile can't quietly reconnect to an old wrapper-held secret. Explicit migration keeps existing `keyring://aictx/...` references, so they still point at the same OS-keyring item. It never reads or copies the secret value. Login writes through the native keyring library. Native stores may show an unlock or consent prompt, so in `--non-interactive` mode keyring reads and writes fail closed.
 
-Static secret values are limited to 1 MiB and must be non-empty UTF-8. They are supplied through a hidden terminal prompt or standard input, then stored in the native OS keyring. For a Claude setup token, supply the raw token without shell syntax or a label. The prompt normalizes line wrapping and ASCII indentation but rejects blank, ambiguous, or unsupported input before storage. Pasted text is handled as data and is never executed. No ordinary secret-valued command-line flag exists.
+Static secret values can be at most 1 MiB and must be non-empty UTF-8. You enter them through a hidden terminal prompt or standard input, and they're stored in the native OS keyring. For a Claude setup token, paste the raw token with no shell syntax or label. The prompt normalizes line wrapping and ASCII indentation, but it rejects blank, ambiguous, or unsupported input before storing anything. Pasted text is treated as data and is never executed. There is no ordinary command-line flag that takes a secret value.
 
 ## Profiles
 
-Profile IDs always have the form `claude:name` or `codex:name`. They are renameable display references. Each profile also receives an immutable `profile_uid` and a unique, absolute mutable state directory. Two profiles cannot share a UID or state directory. The directory leaf is private implementation state and does not need to match the profile name.
+Profile IDs always look like `claude:name` or `codex:name`. They're display names, and you can rename them. Each profile also gets an immutable `profile_uid` and its own absolute, mutable state directory. No two profiles can share a UID or a state directory. The last component of the directory path is private implementation state and doesn't have to match the profile name.
 
-The dashboard can add the ordinary supported authentication shapes and Claude WIF; specialized Codex WIF enrollment is CLI-only. It neither enrolls Codex WIF nor edits its authority fields. Profile Edit changes only non-secret identity hints and, for Codex, the credential-store policy. It does not change the provider, authentication mode, private state directory, or secret reference. Empty Edit fields keep existing identity hints; `-` clears the selected hint.
+The dashboard can add profiles for the ordinary supported authentication modes and for Claude WIF. Codex WIF enrollment is more specialized and is CLI-only: the dashboard can't enroll it or edit its authority fields. Profile Edit changes only non-secret identity hints and, for Codex, the credential-store policy. It doesn't change the provider, authentication mode, private state directory, or secret reference. Leaving an Edit field empty keeps the existing hint; entering `-` clears it.
 
-Profile Rename changes the profile ID and every context reference to it. The profile UID, existing private state directory, and `secret_ref` remain unchanged. This keeps lifecycle identity, isolated vendor login state, and the wrapper-held keyring reference attached to the same local account.
+Profile Rename changes the profile ID and updates every context that refers to it. The profile UID, the existing private state directory, and `secret_ref` stay the same. So after a rename, the lifecycle identity, the isolated vendor login state, and the wrapper-held keyring reference are all still attached to the same local account.
 
-Dashboard profile removal does not read or delete the keyring item. It removes the unreferenced profile metadata, records the immutable profile UID as retired, and leaves the immutable managed vendor directory detached at the same path. Neither the UID nor that directory is reused automatically, and the directory can contain vendor-owned credentials. `ctxlane` does not perform automated orphan cleanup. A private `p-*` leaf does not distinguish configured state from detached state, so never delete one based on its name alone; verify that no configured profile references the exact path first.
+Removing a profile from the dashboard doesn't read or delete the keyring item. It removes the profile metadata (which no context may still reference), records the immutable profile UID as retired, and leaves the immutable managed vendor directory detached at the same path. Neither the UID nor the directory gets reused automatically. Be aware that the directory can still hold credentials owned by the vendor. `ctxlane` doesn't clean up orphaned directories for you. You can't tell configured state from detached state by the name of a private `p-*` directory, so never delete one based on its name alone. First check that no configured profile references that exact path.
 
-Use the explicit CLI `profile remove --delete-secret` option when you also intend to delete a wrapper-held keyring credential. If keyring cleanup fails, `ctxlane` attempts to restore the profile metadata. A successful rollback leaves the profile configured; if rollback also fails, the command reports both failures and the metadata may already be absent. Remote credentials are never revoked by local profile removal.
+If you also want to delete a wrapper-held keyring credential, use `profile remove --delete-secret` from the CLI. If the keyring cleanup fails, `ctxlane` tries to restore the profile metadata. If that rollback works, the profile stays configured. If the rollback fails too, the command reports both failures, and the metadata may already be gone. Removing a profile locally never revokes remote credentials.
 
-Every new or upgraded profile has an `automation` policy. The default is deliberately ineligible, empty-scoped, exclusive, and limited to one prospective lease. The policy remains operator-owned metadata: the explicit Linux-only `service` boundary is an unqualified integration surface, and the local `profile automation enable|disable` command is only a bounded policy-editing surface; no production-qualified automation MCP server, provider harness, or controller runtime is shipped. The distributed default binary omits both command surfaces; they require a source build with the non-default `unqualified-automation` Cargo feature. Editing `eligible` by hand does not create or authorize an automation runtime, and the policy does not make ordinary interactive CLI or TUI use depend on one. `doctor` makes the local policy visible by reporting disabled or eligible status with environment, role, and caller scopes reduced to counts. It emits a warning when either the authentication or isolation exception is acknowledged. These fields describe configuration, not lease readiness.
+Every new or upgraded profile has an `automation` policy. The default is deliberately locked down: ineligible, with empty scopes, exclusive, and limited to one prospective lease. The policy is metadata that the operator owns, and not much more than that. The explicit Linux-only `service` boundary is an unqualified integration surface. The local `profile automation enable|disable` command only edits the policy, within fixed bounds. We don't ship a production-qualified automation MCP server, provider harness, or controller runtime.
 
-Valid authentication/billing combinations are fixed:
+The distributed default binary leaves out both of those command surfaces. You only get them in a source build with the non-default `unqualified-automation` Cargo feature. Editing `eligible` by hand doesn't create or authorize an automation runtime, and the policy doesn't make ordinary interactive CLI or TUI use depend on one. `doctor` shows you the local policy: it reports disabled or eligible status, with environment, role, and caller scopes reduced to counts. It warns when either the authentication or the isolation exception is acknowledged. These fields describe configuration. They don't say anything about lease readiness.
 
-At profile creation, `--auth subscription` is the provider-neutral spelling for both vendors. The compatibility spellings `subscription-token` and `chatgpt-oauth` are also accepted as described in the command reference. Serialized profiles always retain the vendor-native values listed in this table.
+The set of valid authentication/billing combinations is fixed. When you create a profile, `--auth subscription` is the provider-neutral spelling for both vendors. The older spellings `subscription-token` and `chatgpt-oauth` still work, as described in the command reference. Saved profiles always use the vendor-native values shown in this table.
 
 | Provider/auth | Required metadata | Static secret |
 | --- | --- | --- |
@@ -162,35 +168,59 @@ At profile creation, `--auth subscription` is the provider-neutral spelling for 
 | Codex `access-token` | required `--workspace`; optional `--account`; optional credential-store policy | yes; also materialized through official Codex login |
 | Codex `wif` | `--federation-rule-id`, `--identity-token-file`, normalized `--workspace` and `--principal`, one or more `--environment`, and `--minimum-codex-version`; optional workload labels and structured context | no; enrollment only, while login/run are unavailable and logout refuses the external identity source |
 
-For Claude WIF, the CLI makes the identity-token path absolute, and it must be a private regular file when used. `ctxlane` sets Anthropic's documented selector environment for the official client; it does not perform token exchange itself.
+For Claude WIF, the CLI makes the identity-token path absolute. When the file is used, it must be a private regular file. `ctxlane` sets the selector environment variables that Anthropic documents for the official client. It doesn't do the token exchange itself.
 
-The v2 profile model validates a closed Codex WIF record containing a federation-rule ID, a syntactically absolute identity-token-file path, expected workspace and principal references, allowed environments and workload labels, optional structured workload context, and a minimum Codex version; CLI `profile add` persists it. Model/config loading is deliberately pure: it does not stat the configured path or prove that the path remains outside a Git worktree. CLI enrollment separately checks the supplied path's Git-worktree ancestry, without opening the token file. Explicit credential diagnostics, and the qualified Claude WIF runtime, repeat repository-location and private-file checks immediately before file use.
+The v2 profile model validates a closed Codex WIF record, and CLI `profile add` saves it. The record contains:
 
-The dashboard does not expose this specialized enrollment form or edit its authority fields. Codex WIF enrollment is configuration foundation only: it does not perform token exchange, authenticate Codex, or prove that the declared Codex version is installed and qualified. `login`, `logout`, and `run` refuse an enrolled Codex WIF profile before token-path-derived filesystem inspection, vendor-state preparation, or process launch until native runtime qualification is implemented. An explicit `credential check` can report only identity-token-file availability. `doctor` does not probe the Codex WIF token path; it reports the native runtime as unqualified.
+- a federation-rule ID;
+- an identity-token-file path that is syntactically absolute;
+- the expected workspace and principal references;
+- allowed environments and workload labels;
+- optional structured workload context;
+- a minimum Codex version.
 
-For Claude static credentials, `claude auth status --json` checks the local authentication route and any configured organization evidence. It does not make a model request. Treat the first successful model request as the remote validity check; neither local status nor one request proves future expiry or revocation state.
+Loading the model and config is deliberately pure. It doesn't stat the configured path or prove that the path is still outside a Git worktree. CLI enrollment does its own check of whether the supplied path sits inside a Git worktree, without opening the token file. Explicit credential diagnostics, and the qualified Claude WIF runtime, repeat the repository-location and private-file checks right before they use the file.
 
-For Codex, `ctxlane` maintains these values in the isolated profile `config.toml`:
+The dashboard doesn't offer this enrollment form or edit its authority fields. Codex WIF enrollment only lays down configuration. It doesn't exchange tokens, authenticate Codex, or prove that the declared Codex version is installed and qualified. Until native runtime qualification is implemented, `login`, `logout`, and `run` refuse an enrolled Codex WIF profile. They refuse before inspecting anything on disk based on the token path, before preparing vendor state, and before launching a process. An explicit `credential check` can only tell you whether the identity-token file is available. `doctor` doesn't probe the Codex WIF token path at all; it reports the native runtime as unqualified.
+
+For Claude static credentials, `claude auth status --json` checks the local authentication route and any configured organization evidence. It doesn't make a model request. Treat the first successful model request as the check that the credential works remotely. Neither the local status nor a single request tells you anything about future expiry or revocation.
+
+For Codex, `ctxlane` manages these values in the profile's isolated `config.toml`:
 
 - `forced_login_method = "api"` for API keys, otherwise `"chatgpt"`;
 - `cli_auth_credentials_store` from the profile;
 - `forced_chatgpt_workspace_id` when configured.
 - a wrapper-owned `shell_environment_policy` with `inherit = "core"` and default secret exclusions enabled.
 
-Codex API keys and access tokens are sent through the official stdin login flow before a run. Codex therefore caches a second vendor-owned copy according to `cli_auth_credentials_store`; `file` mode stores it in plaintext inside the owner-only isolated `CODEX_HOME`. `keyring` and `auto` are supported, but their storage and isolation semantics remain defined by Codex and the operating system. The static credential is not placed in the main Codex child environment. Treat configured and detached Codex state as credential-bearing material.
+Before a run, Codex API keys and access tokens go through the official stdin login flow. As a result, Codex caches its own second copy, stored according to `cli_auth_credentials_store`. In `file` mode that copy sits in plaintext inside the owner-only isolated `CODEX_HOME`. `keyring` and `auto` are supported too, but how they store and isolate the credential is up to Codex and the operating system. The static credential is not placed in the main Codex child environment. Treat both configured and detached Codex state as material that holds credentials.
 
 ## Contexts and bindings
 
-The first context becomes the default. A context must contain at least one provider and may reference only existing profiles of that provider. Dashboard Context Edit changes the provider selections. A context whose name would change cannot be renamed while it is active; switch to another context first. When permitted, Context Rename updates the context key, the default selection when applicable, and every binding that points to the old name.
+The first context you create becomes the default. A context needs at least one provider, and it can only reference existing profiles for that provider. Context Edit in the dashboard changes the provider selections. You can't rename the active context, so switch to another one first. Once that's done, Context Rename updates the context key, the default selection if it pointed at this context, and every binding that uses the old name.
 
-Bindings are canonical absolute directories. The nearest ancestor binding wins. They are recorded in global metadata through `ctxlane bind` or the dashboard; repository configuration cannot choose a secret reference, executable, or command. Dashboard Binding Edit can replace both the path and context. Its new path must exist. Removal matches the saved path directly, so a binding can still be removed after its directory has been deleted.
+Bindings are canonical absolute directories, and the nearest ancestor binding wins. They live in global metadata and are set through `ctxlane bind` or the dashboard. Repository configuration can't pick a secret reference, executable, or command. Binding Edit in the dashboard can replace the path, the context, or both, but the new path must exist. Removal matches the saved path directly, so you can still remove a binding after its directory has been deleted.
 
 ## Child environment policy
 
-`ctxlane run` clears the child environment and reconstructs it from inherited variables plus the selected profile. It removes current and legacy wrapper selectors, vendor-prefixed variables, profile/home selectors, process-loader/interpreter injection controls, proxy and custom CA controls, and unsafe `PATH` entries before adding only wrapper-selected inputs. Claude receives its selected authentication input plus subprocess scrubbing; Codex static credentials are delivered through official stdin login and are absent from the main child environment. Configure required corporate routing in a trusted system/vendor installation; arbitrary inherited proxy or CA overrides are intentionally unsupported in `0.3.0`.
+`ctxlane run` clears the child environment and rebuilds it from inherited variables plus the selected profile. Before adding the inputs it chose, it strips out:
 
-The child inherits stdio, and forwarded arguments remain an argument vector. No shell parses them. Vendor exit codes are returned to the caller; Unix signals are mapped to the usual `128 + signal` convention.
+- current and legacy wrapper selectors;
+- vendor-prefixed variables;
+- profile/home selectors;
+- controls for injecting a process loader or interpreter;
+- proxy and custom CA controls;
+- unsafe `PATH` entries.
 
-Claude project settings (`.claude/settings*.json`, `.mcp.json`), agent/skill/command entrypoint frontmatter and project plugin manifests, Codex project settings (`.codex/config.toml`), and `.codex/hooks.json` are inspected on current-directory ancestors to the Git/home boundary. Credential/endpoint overrides, executable loaders, and startup repository command hooks are refused. Profile-local settings are also inspected for competing credential and routing configuration.
+Claude gets its selected authentication input, plus subprocess scrubbing. Codex static credentials go in through the official stdin login and never appear in the main child environment. If you need corporate routing, configure it in a trusted system or vendor installation. Arbitrary inherited proxy or CA overrides are intentionally unsupported in `0.3.0`.
 
-Claude can discover a descendant `.claude` definition after it reads or edits a nested file later in an interactive session. `ctxlane` blocks `--add-dir` and forces Claude's documented subprocess credential scrubbing, but it does not recursively freeze or pre-scan an entire changing repository. Treat later descendant extension discovery as residual repository-code execution risk; do not authorize untrusted tool use merely because startup validation passed.
+The child inherits stdio, and forwarded arguments stay an argument vector. No shell ever parses them. The vendor's exit code comes back to you, and on Unix a signal maps to the usual `128 + signal`.
+
+Starting from the current directory and walking up to the Git or home boundary, `ctxlane` inspects:
+
+- Claude project settings (`.claude/settings*.json`, `.mcp.json`);
+- agent/skill/command entrypoint frontmatter and project plugin manifests;
+- Codex project settings (`.codex/config.toml`) and `.codex/hooks.json`.
+
+It refuses credential or endpoint overrides, executable loaders, and repository command hooks that run at startup. It also checks profile-local settings for competing credential and routing configuration.
+
+There's a gap here you should know about. Later in an interactive session, after Claude reads or edits a nested file, it can discover a `.claude` definition further down the tree. `ctxlane` blocks `--add-dir` and forces Claude's documented subprocess credential scrubbing. It does not recursively freeze or pre-scan an entire repository that keeps changing. Treat those later discoveries as a remaining risk that repository code gets executed. Passing startup validation is not, by itself, a reason to allow untrusted tool use.

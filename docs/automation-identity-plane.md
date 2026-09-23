@@ -2,16 +2,28 @@
 
 ## Status and release boundary
 
-The distributed default binary is standalone-safe: it omits the unqualified `exec`, `leases`, `mcp`, `service`, and profile-automation mutation commands. Those experimental command surfaces require a source build with the non-default `unqualified-automation` Cargo feature; the read-only automation diagnostics and secret-free profile automation projection remain available by default.
+The distributed default binary is standalone-safe. It omits the unqualified `exec`, `leases`, `mcp`, `service`, and profile-automation mutation commands. Those experimental command surfaces need a source build with the non-default `unqualified-automation` Cargo feature. The read-only automation diagnostics and the secret-free profile automation projection remain available by default.
 
-This document is the Phase-0 security and architecture contract for evolving `ctxlane` into a local automation identity plane. Phase 0 defines authority, isolation, lifecycle, and integration ownership. The repository contains sealed implementation checkpoints and an explicitly unqualified service checkpoint, but it does not yet qualify a production authority path.
+This document is the Phase-0 security and architecture contract for evolving `ctxlane` into a local automation identity plane. Phase 0 defines authority, isolation, lifecycle, and integration ownership. The repository contains sealed implementation checkpoints and an explicitly unqualified service checkpoint. It does not yet qualify a production authority path.
 
-The current `ctxlane` code remains a local account-isolation CLI and TUI plus an explicitly unqualified service checkpoint. It does not yet provide a supported production MCP server, complete durable lease recovery, readiness qualification, or lease-enforced structured provider harness. A sealed crate-internal authority checkpoint validates an operator-owned file, implements strict canonical Ed25519 work-order proof verification, and produces platform-specific caller evidence. A separate sealed schema-v4 SQLite foundation implements store-private request/replay, lease-lifecycle, four-dimensional capacity, audit, retention-pruning, process journaling, and recovery mechanics on Linux/macOS local filesystems. The explicit Linux-only `ctxlane service start/status/stop` surface now composes the owner-private authority/store/listener only on a qualified service path; stale markers, unqualified authority, and unsupported targets remain fail-closed. Its bounded MCP dispatcher, authenticated record receiver, and STDIO connector are implemented in the service composition, but remain unqualified. Authenticated acquisition has an explicit operator-owned activation-resolver seam; the shipped runtime has no resolver and atomically terminalizes an otherwise valid request as `profile-not-ready` instead of exposing an unresolved lease as authority. A crate-private fixed-fake harness boundary accepts only the existing sealed store admission token, preserves `Prepared` versus `AlreadyJournaled`, binds service/fencing/policy/request digests, rejects stale or mismatched evidence, and supports deterministic in-process cancellation. The bridge launches only a credential-free `/bin/sleep` process with cleared environment and null stdio, retains it through controlled shutdown, polls unexpected child exits into a worker-failed terminal record, and reports no production qualification; it is not a production provider harness or sandbox. The optional `ctxlane mcp serve --stdio` command remains only a transport connector to a future operator-owned authenticated socket; it is not an authority source and does not grant lease, lifecycle, or provider authority. Production automation identity-plane use is blocked until the later implementation phases and their Linux-native, controller-integration, failure-injection, recovery, credential-search, and negative-security tests pass.
+The current `ctxlane` code is still a local account-isolation CLI and TUI plus an explicitly unqualified service checkpoint. It does not yet provide a supported production MCP server, complete durable lease recovery, readiness qualification, or a lease-enforced structured provider harness.
+
+What the repository does contain:
+
+- A sealed, crate-internal authority checkpoint. It validates an operator-owned file, implements strict canonical Ed25519 work-order proof verification, and produces platform-specific caller evidence.
+- A separate sealed schema-v4 SQLite foundation. On Linux/macOS local filesystems it implements store-private request/replay, lease-lifecycle, four-dimensional capacity, audit, retention-pruning, process journaling, and recovery mechanics.
+- The explicit Linux-only `ctxlane service start/status/stop` surface. It now composes the owner-private authority/store/listener only on a qualified service path. Stale markers, unqualified authority, and unsupported targets remain fail-closed. Its bounded MCP dispatcher, authenticated record receiver, and STDIO connector are implemented in the service composition, but remain unqualified.
+- An explicit operator-owned activation-resolver seam for authenticated acquisition. The shipped runtime has no resolver. Instead of exposing an unresolved lease as authority, it atomically terminalizes an otherwise valid request as `profile-not-ready`.
+- A crate-private fixed-fake harness boundary. It accepts only the existing sealed store admission token, preserves `Prepared` versus `AlreadyJournaled`, and binds service/fencing/policy/request digests. It rejects stale or mismatched evidence and supports deterministic in-process cancellation.
+- The fixed-fake bridge. It launches only a credential-free `/bin/sleep` process with a cleared environment and null stdio, and retains it through controlled shutdown. It polls unexpected child exits into a worker-failed terminal record and reports no production qualification. It is not a production provider harness or sandbox.
+- The optional `ctxlane mcp serve --stdio` command. It is only a transport connector to a future operator-owned authenticated socket. It is not an authority source and does not grant lease, lifecycle, or provider authority.
+
+Production use of the automation identity plane is blocked until the later implementation phases pass, along with their Linux-native, controller-integration, failure-injection, recovery, credential-search, and negative-security tests.
 
 The current checkpoint also contains a Linux-only fixed-process qualification
 boundary and a store-private adapter that records non-secret birth evidence.
 That child is deliberately a fixed `/bin/sleep` process, not a provider
-harness, and no service path can launch it without a future readiness and
+harness. No service path can launch it without a future readiness and
 operation-replay proof.
 
 The production contract is:
@@ -39,37 +51,41 @@ not runtime, build, configuration, or authentication dependencies.
   the current binary.
 
 Ordinary standalone commands never discover, auto-start, or depend on the
-automation service, authority file, or lease database. The one intentional
-cross-boundary signal is a deterministic per-profile fence in the existing
-profile-lock directory: while unresolved automation state owns that fence,
-commands that would use, export, migrate, edit, rename, or remove that profile
-fail closed. Metadata-only listing, status, and context selection remain
-standalone and available, and no ordinary command opens or repairs automation
+automation service, authority file, or lease database. There is one
+intentional signal across that boundary: a deterministic per-profile fence in
+the existing profile-lock directory. While unresolved automation state owns
+that fence, commands that would use, export, migrate, edit, rename, or remove
+that profile fail closed. Metadata-only listing, status, and context selection
+stay standalone and available. No ordinary command opens or repairs automation
 service or lease-database state.
 
 The authority checkpoint has a separate read-only path,
 `config/automation-authority.toml`. `ctxlane automation status` may report only
-whether that path is present; it never reads or displays its contents. Its
+whether that path is present. It never reads or displays the contents. The
 crate-internal loader is used only by the explicit, unqualified service
-checkpoint and has no production-qualified call site. The loader
-accepts only its closed version 1 and at most 1 MiB, requires an owner-private
-regular file and trusted path, refuses links and unsafe mutation, binds the
-prepared state to the expected installation UID and configured host identity,
-and validates strict signing keys plus exact service limits, non-empty
-controller scopes, authentication/isolation exception permissions, rates,
-capacities, and lifetime ceilings. No supported CLI/TUI command creates, edits,
-displays, or consumes this file, and this document intentionally does not
-define an operator-facing file syntax.
+checkpoint and has no production-qualified call site. The loader:
 
-The internal store foundation preserves that boundary by construction. Only a
+- accepts only its closed version 1 and at most 1 MiB;
+- requires an owner-private regular file and a trusted path, and refuses links
+  and unsafe mutation;
+- binds the prepared state to the expected installation UID and configured
+  host identity;
+- validates strict signing keys plus exact service limits, non-empty
+  controller scopes, authentication/isolation exception permissions, rates,
+  capacities, and lifetime ceilings.
+
+No supported CLI/TUI command creates, edits, displays, or consumes this file.
+This document intentionally does not define an operator-facing file syntax.
+
+The internal store foundation keeps that boundary by construction. Only a
 future explicit automation-service entry point may create or open
-`state/automation/lease-store.sqlite3`; metadata loading, profile and context
+`state/automation/lease-store.sqlite3`. Metadata loading, profile and context
 commands, login/logout, normal runs, doctor, and the dashboard do not. Its WAL
 mode is qualified only for an owner-private local filesystem. NFS and other
-network filesystems have no safety claim and must be rejected by future
-deployment preflight. On Windows and other unsupported targets, opening the
-automation store fails before filesystem access while ordinary interactive
-behavior is unchanged.
+network filesystems have no safety claim, and future deployment preflight must
+reject them. On Windows and other unsupported targets, opening the automation
+store fails before filesystem access, and ordinary interactive behavior is
+unchanged.
 
 ## Published Phase-0 wire contracts
 
@@ -89,11 +105,11 @@ release archives:
 - [Automation error v1](../schemas/ctxlane.automation-error.v1.schema.json)
 
 [Schema rules](../schemas/README.md) define canonical request hashing, signed
-work-order bytes, compatibility, and the secret boundary. Publication makes
-the contracts reviewable. The sealed verifier now checks the canonical signed
-authorization primitive, and the current authenticated service serves bounded
-projections; it does not turn a verified proof into production-qualified lease
-or execution authority.
+work-order bytes, compatibility, and the secret boundary. Publishing the
+contracts makes them reviewable. The sealed verifier now checks the canonical
+signed authorization primitive, and the current authenticated service serves
+bounded projections. That does not turn a verified proof into
+production-qualified lease or execution authority.
 
 ## Product boundary
 
@@ -158,28 +174,31 @@ ctxlane MCP adapter ───────► ctxlane lease service
 
 The MCP adapter may run over STDIO for local development and single-host BYOC deployment. The production lease service must have a durable journal and a local authenticated execution channel. On Linux, the preferred channel is a private Unix-domain socket with peer credentials. The socket must not be visible inside the repository sandbox.
 
-The provider harness is trusted and may receive the model-provider credential. Tool execution is separate: model-proposed tool calls go to the controller-owned executor, which runs them in a credential-free sandbox. Runmill could supply that executor in a future optional ASF integration. Existing direct vendor CLI execution remains a local-development backend and is not the production credential-isolation claim.
+The provider harness is trusted and may receive the model-provider credential. Tool execution is separate. Model-proposed tool calls go to the controller-owned executor, which runs them in a credential-free sandbox. Runmill could supply that executor in a future optional ASF integration. Existing direct vendor CLI execution remains a local-development backend. It is not what the production credential-isolation claim rests on.
 
 ### Phase-0 topology decisions
 
-- The existing `ctxlane` binary hosts the explicit service and MCP adapter modes. The current service startup gate remains fail-closed, and Phase 0 does not introduce a separate service executable.
-- One future host service must support multiple independently authenticated controllers. Every controller receives its own caller identity and authorization scope; controller concurrency never falls back to the global active context or directory bindings.
-- Linux is the only production automation platform. macOS is supported for local development and contract testing only. Windows and all other unsupported automation service, MCP, lease, and execution entry points must refuse before credential access, harness launch, network activity, or authority-bearing state mutation. Existing interactive behavior remains separate.
-- Production STDIO MCP is framing, not authentication. The allowlisted adapter must open the fixed operator-owned service channel itself after exec, or connect immediately before exec without changing PID. A supervisor-created connected descriptor delegated from a different opener is rejected because opener and record credentials differ. No delegation protocol exists. The adapter must not discover an ambient untrusted socket, trust environment-supplied identity, infer authority from parentage, or fall back to an unauthenticated in-process lease service.
+- The existing `ctxlane` binary hosts the explicit service and MCP adapter modes. Phase 0 does not introduce a separate service executable. The current service startup gate remains fail-closed.
+- One future host service must support multiple independently authenticated controllers. Every controller receives its own caller identity and authorization scope. Controller concurrency never falls back to the global active context or directory bindings.
+- Linux is the only production automation platform. macOS is supported for local development and contract testing only. On Windows and all other unsupported targets, the automation service, MCP, lease, and execution entry points must refuse before credential access, harness launch, network activity, or authority-bearing state mutation. Existing interactive behavior remains separate.
+- Production STDIO MCP is framing, not authentication. The allowlisted adapter must open the fixed operator-owned service channel itself after exec, or connect immediately before exec without changing PID. A supervisor-created connected descriptor delegated from a different opener is rejected, because the opener and record credentials differ. No delegation protocol exists. The adapter must not discover an ambient untrusted socket, trust environment-supplied identity, infer authority from parentage, or fall back to an unauthenticated in-process lease service.
 - The service channel and all provider state remain outside repository and tool-execution sandboxes.
 
 ## Authority matrix
 
 This is the target service authority matrix. The current sealed authority and
-attestation values are evidence objects only: Linux connection-origin evidence
-is verifier-ineligible, only the sealed payload-bound authenticated-message
-evidence is verifier-eligible, macOS evidence is explicitly development
-unqualified. The explicit Linux service opens the listener only after the
-owner-controlled authority and Linux peer-policy checks pass. Its service and
-MCP composition remains an unqualified integration checkpoint: private Linux
-lifecycle mutation is journal-wired behind the authenticated channel, public
-MCP lifecycle remains refusal-only, and no lease-enforced provider harness is
-provided.
+attestation values are evidence objects only:
+
+- Linux connection-origin evidence is verifier-ineligible.
+- Only the sealed payload-bound authenticated-message evidence is
+  verifier-eligible.
+- macOS evidence is explicitly development-only and unqualified.
+
+The explicit Linux service opens the listener only after the owner-controlled
+authority and Linux peer-policy checks pass. Its service and MCP composition
+remains an unqualified integration checkpoint. Private Linux lifecycle mutation
+is journal-wired behind the authenticated channel. Public MCP lifecycle remains
+refusal-only. No lease-enforced provider harness is provided.
 
 | Actor or input | Authentication or trust basis | Permitted authority | Explicitly denied authority |
 | --- | --- | --- | --- |
@@ -193,36 +212,49 @@ provided.
 | Repository content, unsigned request fields, active contexts, and directory bindings | Untrusted or ambient input | Narrow execution only where an operator policy explicitly permits a repository constraint | Granting, selecting, extending, or widening automation identity authority |
 | CLI `--trusted-runner` assertion | Human- or workflow-supplied compatibility flag | Satisfy the documented assertion requirement for existing non-production CLI flows | Authenticating a production controller, enabling an automation profile, overriding policy, or authorizing a lease or harness |
 
-Authority requires both authenticated transport identity and authorized workload intent. A valid controller without a valid signed work-order reference is refused; a valid signature arriving through an unauthenticated or mismatched controller is also refused.
+Authority requires both authenticated transport identity and authorized workload intent. A valid controller without a valid signed work-order reference is refused. A valid signature that arrives through an unauthenticated or mismatched controller is also refused.
 
 ## Caller authentication and channel binding
 
-The sealed Linux checkpoint attests the process that opened a Unix-domain socket. It
-requires `SO_PEERCRED` and atomic `SO_PEERPIDFD` (upstream Linux 6.5 or a
-qualified backport), retains the pidfd, and fails closed when that facility is
-unavailable. It verifies the pidfd's kernel-reported PID and liveness; stable
-process PID, start time, and all real/effective/saved/filesystem UID/GID values;
-the configured canonical native executable path, bounded SHA-256 digest,
-device/inode and retained metadata snapshot; one protected unified cgroup v2
-path whose final component is the configured systemd service unit; and a stable
-boot identity. The authority configuration digest, host, subject, process,
-executable, and deployment observations are included in the attestation
-binding and revalidated.
+The sealed Linux checkpoint attests the process that opened a Unix-domain
+socket. It requires `SO_PEERCRED` and atomic `SO_PEERPIDFD` (upstream Linux 6.5
+or a qualified backport). It retains the pidfd and fails closed when that
+facility is unavailable. It then verifies:
 
-That result is named connection-origin attestation, not production caller
-authority. A connected descriptor can be inherited or delegated to another
-writer, so the verifier rejects connection evidence. A sealed receiver now
-requires a close-on-exec Unix `SOCK_SEQPACKET` channel, enables and reads back
-`SO_PASSCRED`, and receives one bounded kernel record. It requires exactly one
-non-truncated `SCM_CREDENTIALS` item whose PID/UID/GID match the retained,
-still-live opener; rejects missing, duplicate, changed, or unknown ancillary
-data; closes and rejects every delivered `SCM_RIGHTS` descriptor; and
-revalidates the opener before and after receipt. Its non-cloneable evidence owns
-the exact payload and binds that payload digest to the retained connection
-evidence. Only this message evidence is Linux verifier-eligible. The receiver
-remains crate-internal; its explicit service consumer is implemented and admits
-the listener only after the configured checks pass. It remains an unqualified
-integration checkpoint rather than production authority.
+- the pidfd's kernel-reported PID and liveness;
+- stable process PID, start time, and all real/effective/saved/filesystem
+  UID/GID values;
+- the configured canonical native executable path, bounded SHA-256 digest,
+  device/inode, and retained metadata snapshot;
+- one protected unified cgroup v2 path whose final component is the configured
+  systemd service unit;
+- a stable boot identity.
+
+The attestation binding includes the authority configuration digest and the
+host, subject, process, executable, and deployment observations. All of them
+are revalidated.
+
+That result is named connection-origin attestation. It is not production
+caller authority. A connected descriptor can be inherited or delegated to
+another writer, so the verifier rejects connection evidence.
+
+A sealed receiver works at the message level instead. It:
+
+- requires a close-on-exec Unix `SOCK_SEQPACKET` channel;
+- enables and reads back `SO_PASSCRED`;
+- receives one bounded kernel record;
+- requires exactly one non-truncated `SCM_CREDENTIALS` item whose PID/UID/GID
+  match the retained, still-live opener;
+- rejects missing, duplicate, changed, or unknown ancillary data;
+- closes and rejects every delivered `SCM_RIGHTS` descriptor;
+- revalidates the opener before and after receipt.
+
+Its non-cloneable evidence owns the exact payload and binds that payload digest
+to the retained connection evidence. Only this message evidence is Linux
+verifier-eligible. The receiver remains crate-internal. Its explicit service
+consumer is implemented and admits the listener only after the configured
+checks pass. It remains an unqualified integration checkpoint rather than
+production authority.
 
 Every future production controller channel must additionally satisfy all of
 these checks:
@@ -232,142 +264,193 @@ these checks:
 3. The peer process belongs to the expected systemd unit and cgroup recorded for that controller deployment.
 4. The socket and inherited channel are absent from the repository and tool sandboxes.
 
-A missing, unreadable, unsupported, or mismatched attribute fails closed. UID/GID alone is insufficient because another same-user process may share it. Path alone is insufficient because content can be replaced. Digest alone is insufficient because a copied executable can run outside the supervised deployment. Connection-origin attestation also does not cover dynamic loaders or libraries, environment or arguments, in-memory mutation or ptrace, unusual or network-filesystem semantics, or a writer using a delegated connected descriptor. Protected deployments must qualify those residual trusted-computing-base assumptions rather than treating this checkpoint as a general process-integrity proof.
+A missing, unreadable, unsupported, or mismatched attribute fails closed. No single attribute is enough on its own:
+
+- UID/GID alone is insufficient because another same-user process may share it.
+- Path alone is insufficient because content can be replaced.
+- Digest alone is insufficient because a copied executable can run outside the supervised deployment.
+
+Connection-origin attestation also does not cover dynamic loaders or libraries, environment or arguments, in-memory mutation or ptrace, unusual or network-filesystem semantics, or a writer using a delegated connected descriptor. Protected deployments must qualify those residual trusted-computing-base assumptions. They must not treat this checkpoint as a general process-integrity proof.
 
 The future service must support multiple controllers concurrently. Each allowlist entry has a stable caller subject, independent lease scope, and independent rate and capacity accounting. Client-supplied caller names are diagnostic only and never override the authenticated subject.
 
-For production STDIO, the allowlisted adapter must open the fixed private service channel itself after exec, or connect immediately before exec while retaining the same PID. Passing a supervisor-opened connected descriptor to a distinct adapter process is not supported: `SO_PEERCRED` identifies the opener while `SCM_CREDENTIALS` identifies the writer, and the receiver rejects the mismatch. The adapter refuses when channel or record identity is absent or invalid. Stdin and stdout carry MCP frames only; possession of those streams, process parentage, environment variables, and `--trusted-runner` do not authenticate the caller.
+For production STDIO, the allowlisted adapter must open the fixed private service channel itself after exec, or connect immediately before exec while keeping the same PID. Passing a supervisor-opened connected descriptor to a distinct adapter process is not supported. `SO_PEERCRED` identifies the opener while `SCM_CREDENTIALS` identifies the writer, and the receiver rejects the mismatch. The adapter refuses when channel or record identity is absent or invalid. Stdin and stdout carry MCP frames only. Possession of those streams, process parentage, environment variables, and `--trusted-runner` do not authenticate the caller.
 
 ## Signed work orders and effective policy
 
-The sealed authority loader stores only prepared operator-approved Ed25519 public verification keys. It requires exact lowercase `ed25519:` public-key encoding, rejects weak keys, requires every unique key ID to be referenced by at least one exact controller scope, and never loads a private signing key. Signing private keys remain with the operator's chosen signing system and never enter `ctxlane`.
+The sealed authority loader stores only prepared, operator-approved Ed25519 public verification keys. It requires exact lowercase `ed25519:` public-key encoding and rejects weak keys. Every unique key ID must be referenced by at least one exact controller scope. The loader never loads a private signing key. Signing private keys remain with the operator's chosen signing system and never enter `ctxlane`.
 
-A lease request carries a versioned signed work-order digest reference. Its canonical signed envelope binds the signing-key ID, client request ID, tenant, work-order ID and digest, run and attempt IDs, role, provider, immutable profile UID and explicit display alias, repository/workspace identity, environment, validity bounds, maximum TTL/session authority, and schema version. Changing any bound value invalidates the signature. The internal verifier reuses the published canonical signature message, accepts only the canonical 64-byte unpadded base64url signature form, uses strict Ed25519 verification, enforces validity plus every configured authorization key/scope and TTL/session ceiling, and collapses key, signature, and authorization failures into one redacted error. Its unforgeable result remains bound to the current authority configuration, authenticated message, host, assurance, and payload-specific attestation binding. The explicit service consumes this verified result for one bounded acquisition request; it remains crate-private and does not itself provide production lifecycle, execution, or provider authority. The service parses the authorization from those same authenticated payload bytes; passing a separately sourced authorization would break the binding. The explicitly unqualified macOS local-development message and the sealed Linux authenticated-message evidence are verifier-eligible; Linux connection-origin evidence is rejected.
+A lease request carries a versioned signed work-order digest reference. Its canonical signed envelope binds:
 
-The parsed top-level `client_request_id` is a service-global replay key. After strict decoding and transport authentication, the service looks it up under the global idempotency lock before semantic evaluation. The v1-v4 request record durably records its canonical request digest and authenticated caller and host; the sealed lifecycle-operation journal separately records renew, revoke, and close reservations/results and refuses pending or conflicting retries. An exact retry returns the recorded lease or lifecycle receipt only when every recorded binding matches. A changed request or cross-caller or cross-host reuse returns the pre-lease `idempotency-conflict` error with no lease ID and no disclosure about an existing request or lease. Production qualification still requires binding the operation replay record to the current authority/controller configuration epoch before enabling a real provider harness. The signed envelope contains the same ID as an authority gate. A fresh top-level ID paired with an envelope that signs another ID can create a durable `work-order-authorization-mismatch` refusal, but it cannot create additional authority. These rules are controller-neutral and would apply equally to future standalone automation and optional controller integrations.
+- the signing-key ID and client request ID;
+- the tenant, work-order ID and digest, and run and attempt IDs;
+- the role, provider, immutable profile UID, and explicit display alias;
+- the repository/workspace identity and environment;
+- the validity bounds and maximum TTL/session authority;
+- the schema version.
 
-The signed envelope expresses maximum requested authority; it does not override local policy. Its `expires_at` value bounds all derived lease authority, not only when the request may be presented. Acquisition refuses a requested TTL that would cross that time, and the service sets the lease's maximum expiry to the earlier of the signed expiry and the issued time plus the signed maximum session. Renewal and launch recheck that bound. The service computes the effective policy as the intersection of:
+Changing any bound value invalidates the signature.
+
+The internal verifier reuses the published canonical signature message. It accepts only the canonical 64-byte unpadded base64url signature form and uses strict Ed25519 verification. It enforces validity plus every configured authorization key/scope and TTL/session ceiling. Key, signature, and authorization failures collapse into one redacted error. The verifier's unforgeable result remains bound to the current authority configuration, authenticated message, host, assurance, and payload-specific attestation binding.
+
+The explicit service consumes this verified result for one bounded acquisition request. It remains crate-private and does not itself provide production lifecycle, execution, or provider authority. The service parses the authorization from those same authenticated payload bytes; passing a separately sourced authorization would break the binding. Two kinds of evidence are verifier-eligible: the explicitly unqualified macOS local-development message and the sealed Linux authenticated-message evidence. Linux connection-origin evidence is rejected.
+
+The parsed top-level `client_request_id` is a service-global replay key. After strict decoding and transport authentication, the service looks it up under the global idempotency lock, before any semantic evaluation.
+
+Replay state lives in two places. The v1-v4 request record durably records its canonical request digest and the authenticated caller and host. The sealed lifecycle-operation journal separately records renew, revoke, and close reservations/results, and refuses pending or conflicting retries.
+
+An exact retry returns the recorded lease or lifecycle receipt, but only when every recorded binding matches. A changed request, or reuse across callers or hosts, returns the pre-lease `idempotency-conflict` error. That error carries no lease ID and discloses nothing about an existing request or lease. Production qualification still requires binding the operation replay record to the current authority/controller configuration epoch before a real provider harness is enabled.
+
+The signed envelope contains the same ID as an authority gate. A fresh top-level ID paired with an envelope that signs another ID can create a durable `work-order-authorization-mismatch` refusal. It cannot create additional authority. These rules are controller-neutral. They would apply equally to future standalone automation and to optional controller integrations.
+
+The signed envelope expresses the maximum requested authority. It does not override local policy. Its `expires_at` value bounds all derived lease authority, not only the window in which the request may be presented. Acquisition refuses a requested TTL that would cross that time. The service sets the lease's maximum expiry to the earlier of two times: the signed expiry, and the issued time plus the signed maximum session. Renewal and launch recheck that bound. The service computes the effective policy as the intersection of:
 
 - operator-owned profile and automation policy;
 - the authenticated controller's allowlist and host limits;
 - the verified signed work-order constraints;
 - current service, provider, role, environment, concurrency, TTL, and isolation limits.
 
-The service serializes that result with a versioned canonical encoding and computes the effective policy digest. A successfully resolved lease persists and returns that digest as non-secret attribution, then revalidates it at launch and renewal. `REQUESTED` and `REFUSED` responses keep the field null. A v1 request always includes `policy_digest`: `null` means the client makes no equality assertion, while a non-null digest must match the server-computed value or acquisition is refused. In either form, the client field is never authority and cannot widen effective policy.
+The service serializes that result with a versioned canonical encoding and computes the effective policy digest. A successfully resolved lease persists and returns that digest as non-secret attribution. The service revalidates it at launch and renewal. `REQUESTED` and `REFUSED` responses keep the field null.
+
+A v1 request always includes `policy_digest`. A `null` value means the client makes no equality assertion. A non-null digest must match the server-computed value, or acquisition is refused. In either form, the client field is never authority and cannot widen effective policy.
 
 The explicit service verifies the authenticated request and signed Work Order,
-records global replay state, and then delegates current profile/readiness and
-provider identity resolution to an operator-owned activation resolver. The
-resolver result is checked against the exact request, authenticated caller,
-authenticated host, and policy-digest expectation before the store can activate
-the lease. If no resolver is installed, or it returns a non-capacity refusal,
-the service durably commits a `REFUSED` response (`profile-not-ready` by
-default). Capacity remains a store-side atomic recount and cannot be supplied
-as a caller-side refusal. This boundary is intentionally useful for a future
-standalone controller or optional ASF/Runmill integration, but its default
-runtime is not a production identity provider or harness composition.
+and records global replay state. It then delegates current profile/readiness
+and provider identity resolution to an operator-owned activation resolver.
+Before the store can activate the lease, the resolver result is checked against
+the exact request, authenticated caller, authenticated host, and policy-digest
+expectation. If no resolver is installed, or the resolver returns a
+non-capacity refusal, the service durably commits a `REFUSED` response
+(`profile-not-ready` by default). Capacity remains a store-side atomic recount.
+It cannot be supplied as a caller-side refusal. This boundary is deliberately
+useful for a future standalone controller or an optional ASF/Runmill
+integration. Its default runtime, though, is not a production identity provider
+or harness composition.
 
-The current CLI provides a local operator-only `profile automation enable|disable` surface for validated profile policy edits. Signing-key and authority-file management remain future operator surfaces; no current command creates, edits, displays, or consumes those files, and manual creation of the internal file does not enable a listener or service. MCP, repositories, work orders, controllers, and harnesses may not create, edit, enable, or widen a profile's automation policy. Work-order and repository constraints may only narrow authority.
+The current CLI provides a local, operator-only `profile automation enable|disable` surface for validated profile policy edits. Signing-key and authority-file management remain future operator surfaces. No current command creates, edits, displays, or consumes those files, and creating the internal file by hand does not enable a listener or service. MCP, repositories, work orders, controllers, and harnesses may not create, edit, enable, or widen a profile's automation policy. Work-order and repository constraints may only narrow authority.
 
 ## Stable profile identity and state isolation
 
 Every profile receives an immutable internal profile UID. The human-readable `claude:name` or `codex:name` reference is a renameable alias. Renaming preserves the UID; removal never permits UID reuse. Leases, policy, audit events, provider-state ownership, principal verification, and concurrency accounting bind to the UID and record the display reference only for diagnosis.
 
 The sealed lifecycle checkpoint implements the profile interlock before any
-`REQUESTED` row is published. A new request first performs its global replay
-lookup; exact replay or an idempotency conflict returns before profile lookup or
-fence access. Only an unseen key resolves the current profile under its legacy
-alias-exclusive and immutable UID-lifecycle-exclusive locks, creates and
-synchronizes the marker, retains the alias lock, converts the lifecycle lock to
-shared, and then starts a second replay-first transaction that may insert
-`REQUESTED`. A syntactically valid missing profile or provider mismatch is
-instead inserted as `REQUESTED` plus terminal `REFUSED` in one transaction, so
-it leaves neither an unfenced unresolved row nor an arbitrary marker.
+`REQUESTED` row is published. The sequence is:
+
+1. A new request first performs its global replay lookup. An exact replay or an
+   idempotency conflict returns before any profile lookup or fence access.
+2. Only an unseen key resolves the current profile, under its legacy
+   alias-exclusive and immutable UID-lifecycle-exclusive locks.
+3. The service creates and synchronizes the marker, retains the alias lock, and
+   converts the lifecycle lock to shared.
+4. It then starts a second replay-first transaction, which may insert
+   `REQUESTED`.
+
+A syntactically valid request for a missing profile, or one with a provider
+mismatch, goes a different way. It is inserted as `REQUESTED` plus terminal
+`REFUSED` in one transaction. That leaves neither an unfenced unresolved row nor
+an arbitrary marker.
 
 The marker path is
 `state/profile-locks/<profile_uid>-automation.fence`. Its closed version-1 text
-binds the installation UID, immutable profile UID, a random fence ID, and one
-exact provider/profile alias captured as the representative at publication.
-The bytes do not enumerate every alias retained later for recovery. On Linux
-and macOS the marker is created with exclusive
-no-follow semantics and `0600` mode, must remain a current-user-owned regular
-single-link file, and is bound to its opened inode, exact canonical bytes, and
-full metadata snapshot. The file and parent directory are synchronized before
-`REQUESTED`; deletion rechecks that complete binding and synchronizes the parent
-again. All service-held marker and lock descriptors are close-on-exec.
+binds the installation UID, the immutable profile UID, a random fence ID, and
+one exact provider/profile alias captured as the representative at publication.
+The bytes do not enumerate every alias retained later for recovery.
+
+On Linux and macOS the marker is created with exclusive no-follow semantics and
+`0600` mode. It must remain a current-user-owned regular single-link file. It is
+bound to its opened inode, exact canonical bytes, and full metadata snapshot.
+The file and parent directory are synchronized before `REQUESTED`. Deletion
+rechecks that complete binding and synchronizes the parent again. All
+service-held marker and lock descriptors are close-on-exec.
+
 New profile lock files are likewise created owner-private and close-on-exec.
-Pre-existing group/other-accessible, symlinked, or multiply linked lock files
-are refused without chmod normalization or target mutation; operators must
-repair or remove an obsolete unsafe lock explicitly after verifying that it is
-not in use.
+Pre-existing lock files that are group/other-accessible, symlinked, or multiply
+linked are refused without chmod normalization or target mutation. Operators
+must repair or remove an obsolete unsafe lock explicitly, after verifying that
+it is not in use.
 
 Any object or ambiguity at that deterministic marker path makes ordinary
-profile use fail closed under the already-held UID lifecycle lock. This covers
+profile use fail closed, under the already-held UID lifecycle lock. This covers
 vendor runs, login/logout, credential/readiness inspection, doctor vendor-state
-inspection, `ctxlane env`, and vendor-state migration, as well as profile edit,
-rename, and removal. The check is local and never opens the service, authority
-file, or lease database. An unrelated profile and metadata-only commands remain
-independent. Windows and other targets do not implement the sealed automation
-fence and keep ordinary behavior unchanged.
+inspection, `ctxlane env`, and vendor-state migration. It also covers profile
+edit, rename, and removal. The check is local. It never opens the service,
+authority file, or lease database. An unrelated profile and metadata-only
+commands remain independent. Windows and other targets do not implement the
+sealed automation fence and keep ordinary behavior unchanged.
 
-`REQUESTED` and `ERROR` are unresolved, as are active, renewing, quarantined,
+`REQUESTED` and `ERROR` are unresolved. So are active, renewing, quarantined,
 recovery-required, and nonterminal reservation/process records. A crash after
 marker publication therefore leaves a deliberate false-positive fence.
-Readiness recovery scans and validates every marker, rejects an alias claimed
-by multiple UIDs, and acquires the complete canonical lock set before reopening
-any marker. For each UID that set includes the marker's representative legacy
-alias, the current same-provider config alias when one exists, and the UID
-lifecycle lock. Recovery of eligible prior-generation `REQUESTED`/`REFUSED`
-rows may nonblockingly extend the live guard with another exact same-provider
-historical alias; the marker remains representative and is not rewritten.
+
+Readiness recovery scans and validates every marker and rejects an alias
+claimed by multiple UIDs. It acquires the complete canonical lock set before
+reopening any marker. For each UID, that set includes:
+
+- the marker's representative legacy alias;
+- the current same-provider config alias, when one exists;
+- the UID lifecycle lock.
+
+While recovering eligible prior-generation `REQUESTED`/`REFUSED` rows, recovery
+may nonblockingly extend the live guard with another exact same-provider
+historical alias. The marker remains representative and is not rewritten.
 Every retained alias stays exclusive until the UID's complete blocker set is
-empty. A provider mismatch within one combined UID fence is unsafe rather than
-an extensible alias history. Recovery exposes no vendor-use authority and never
-silently adopts or clears an orphan.
+empty. A provider mismatch within one combined UID fence is unsafe. It is not
+treated as an extensible alias history. Recovery exposes no vendor-use
+authority and never silently adopts or clears an orphan.
 
 Removal is permitted only after a fresh database transaction proves the
 complete same-profile blocker set empty while the lifecycle lock is exclusive.
-Ordinary lifecycle-lock contention produces an opaque retryable holder; after
-the contender exits, the surviving store may retry the zero-blocker clear.
-A transient database-read failure is likewise retryable only when a validated
-downgrade restores the ordinary shared guard. Marker, identity, lock, I/O,
-transaction, unlink, or synchronization ambiguity that cannot be safely
-revalidated instead produces an opaque hard-deferred holder. It retains every
-acquired legacy alias and the best available lifecycle/marker state until fresh
-process recovery. In particular, a parent-directory synchronization failure
-after a successful unlink can leave no marker pathname, so the live holder
-retains the lifecycle lock exclusively as well as every alias lock. If initial
-startup recovery itself fails before a StoreCore exists, only the durable
-marker and process-down fail-closed boundary remain; there is no surviving
-process in which to retain those descriptors. Current binaries still refuse
-any object or ambiguity at the marker path. A legacy binary that does not
-understand the marker is not excluded after that failed process exits,
-especially when marker corruption prevents recovery from deriving a
-trustworthy representative alias; that cross-version failure case remains
+When clearing cannot finish, the result is one of two opaque holders:
+
+- A retryable holder. Ordinary lifecycle-lock contention produces one. After
+  the contender exits, the surviving store may retry the zero-blocker clear. A
+  transient database-read failure is likewise retryable, but only when a
+  validated downgrade restores the ordinary shared guard.
+- A hard-deferred holder. Marker, identity, lock, I/O, transaction, unlink, or
+  synchronization ambiguity that cannot be safely revalidated produces one. It
+  retains every acquired legacy alias and the best available lifecycle/marker
+  state until fresh process recovery. In particular, a parent-directory
+  synchronization failure after a successful unlink can leave no marker
+  pathname. The live holder then retains the lifecycle lock exclusively, as
+  well as every alias lock.
+
+If initial startup recovery itself fails before a StoreCore exists, only the
+durable marker and the process-down fail-closed boundary remain. There is no
+surviving process in which to retain those descriptors. Current binaries still
+refuse any object or ambiguity at the marker path. A legacy binary that does
+not understand the marker is not excluded after that failed process exits.
+This matters most when marker corruption prevents recovery from deriving a
+trustworthy representative alias. That cross-version failure case remains
 unqualified.
 
-The retained legacy alias-exclusive lock drains and excludes v0.2 runners that
-know only the renameable alias lock while the service process lives. This is not
-yet a crash-continuity claim for old binaries: after service `SIGKILL`, an old
-binary does not understand the durable marker and can reuse the profile. That
-mixed-version case remains unqualified until the future supervisor receives an
-authenticated duplicate of the legacy alias and per-lease resource lock open
-descriptions and retains them for the child lifetime. Ordinary child processes
-do not inherit these close-on-exec descriptors.
+While the service process lives, the retained legacy alias-exclusive lock
+drains and excludes v0.2 runners, which know only the renameable alias lock.
+This is not yet a crash-continuity claim for old binaries. After a service
+`SIGKILL`, an old binary does not understand the durable marker and can reuse
+the profile. That mixed-version case remains unqualified until the future
+supervisor receives an authenticated duplicate of the legacy alias and
+per-lease resource lock open descriptions, and retains them for the child
+lifetime. Ordinary child processes do not inherit these close-on-exec
+descriptors.
 
-The opaque per-lease resource guard is bound to the validated effective policy's
-resource mode. Exclusive policy takes the UID resource lock exclusively. Shared
-policy may take it shared only for exactly credential-isolated plus stateless
-state, or per-lease-isolated credentials plus per-lease-isolated state; every
-lease retains its own guard. Copied-credential-development profiles always stay
-exclusive, including local-development and PR-review exception paths. Shared
-guards may coexist, but they exclude every ordinary profile consumer, which
-continues to take the UID resource lock exclusively. The lock mode is a
-compatibility interlock, not isolation proof: mutable concurrent leases still
-require distinct qualified writable homes and proof that vendor-owned state
-outside them cannot cross leases.
+The opaque per-lease resource guard is bound to the resource mode of the
+validated effective policy:
 
-Per-lease state paths remain internal. MCP and controller responses expose neither a vendor-home path nor a credential path. A terminal lease cannot make its mutable state available to a later lease until cleanup and identity checks complete; detached or quarantined state is never selected by name or silently reused.
+- Exclusive policy takes the UID resource lock exclusively.
+- Shared policy may take it shared only for two combinations: exactly
+  credential-isolated plus stateless state, or per-lease-isolated credentials
+  plus per-lease-isolated state. Every lease retains its own guard.
+- Copied-credential-development profiles always stay exclusive, including on
+  the local-development and PR-review exception paths.
+
+Shared guards may coexist with each other. They exclude every ordinary profile
+consumer, which continues to take the UID resource lock exclusively.
+
+The lock mode is a compatibility interlock, not isolation proof. Mutable
+concurrent leases still require distinct qualified writable homes, plus proof
+that vendor-owned state outside those homes cannot cross leases.
+
+Per-lease state paths remain internal. MCP and controller responses expose neither a vendor-home path nor a credential path. A terminal lease cannot make its mutable state available to a later lease until cleanup and identity checks complete. Detached or quarantined state is never selected by name or silently reused.
 
 ## Lease fencing, renewal, and recovery
 
@@ -380,30 +463,41 @@ Renewal is a fenced state transition:
 3. An attached harness must acknowledge that exact generation over its authenticated execution channel within the bounded acknowledgement window.
 4. Until acknowledgement, the renewal is not reported as usable. A missing, late, or mismatched acknowledgement revokes the lease, fences new access immediately, records the reason, and terminates the harness after the bounded grace period.
 
-Once rotation is persisted, the old generation cannot launch, reconnect, or perform another privileged provider operation. Revocation, expiration, service restart, and recovery apply the same fail-closed generation checks. The current sealed store schema v4 preserves the monotonic high-water and interval anchor needed for lossless snapshots, validates the complete per-lease audit chain, reconstructs every status on exact replay, exposes only redacted non-resumable recovery evidence, and refuses readiness while unresolved prior-generation state exists. Store-private transactional writers cover activation, renewal intent and acknowledgement, close, revoke, error, deadline enforcement, four-dimensional capacity, terminal-only prior-generation recovery, process journaling, and audited pruning. They commit a changed fail-closed snapshot even when the domain operation returns an error.
+Once rotation is persisted, the old generation cannot launch, reconnect, or perform another privileged provider operation. Revocation, expiration, service restart, and recovery apply the same fail-closed generation checks.
+
+The current sealed store (schema v4):
+
+- preserves the monotonic high-water and interval anchor needed for lossless snapshots;
+- validates the complete per-lease audit chain;
+- reconstructs every status on exact replay;
+- exposes only redacted, non-resumable recovery evidence;
+- refuses readiness while unresolved prior-generation state exists.
+
+Store-private transactional writers cover activation, renewal intent and acknowledgement, close, revoke, error, deadline enforcement, four-dimensional capacity, terminal-only prior-generation recovery, process journaling, and audited pruning. They commit a changed fail-closed snapshot even when the domain operation returns an error.
 
 Those writers do not form an authority boundary by themselves. The only
 crate-level service entry points are the authenticated activation wrapper and
-the explicit resolver seam; a row version or policy digest does not prove that
+the explicit resolver seam. A row version or policy digest does not prove that
 operator profile policy, readiness evidence, authority configuration, or a
-controller epoch is current. The resolver must authenticate and bind each
-message's verified Work Order, acquire and retain the profile fence, and
-evaluate current profile policy and readiness before returning authority.
+controller epoch is current. Before returning authority, the resolver must
+authenticate and bind each message's verified Work Order, acquire and retain
+the profile fence, and evaluate current profile policy and readiness.
+
 Pure policy evaluation must not durably decide capacity from stale
-caller-supplied usage: only the activation transaction's fresh recount may
+caller-supplied usage. Only the activation transaction's fresh recount may
 produce `capacity-exceeded`. The current checkpoint still has no process
-lifecycle wire protocol, lease-enforced provider harness, cross-generation
-execution resume, or complete CTX-LEASE-007 recovery.
+lifecycle wire protocol, no lease-enforced provider harness, no
+cross-generation execution resume, and no complete CTX-LEASE-007 recovery.
 
 ## Fixed structured harness
 
-The production execution gate accepts an opaque lease handle and a bounded structured request for the operator-configured provider harness. It does not accept a shell command, arbitrary executable path, caller-controlled environment, credential reference, vendor-home path, or unrestricted argument vector. Executable selection, canonical path, digest, provider compatibility, and allowed structured fields come from operator-owned policy.
+The production execution gate accepts an opaque lease handle and a bounded structured request for the operator-configured provider harness. It does not accept a shell command, an arbitrary executable path, a caller-controlled environment, a credential reference, a vendor-home path, or an unrestricted argument vector. Executable selection, canonical path, digest, provider compatibility, and allowed structured fields all come from operator-owned policy.
 
-The harness alone may receive the selected model-provider credential. It speaks the provider protocol and emits structured tool requests to the controller-owned executor. That executor runs requests in a credential-free sandbox that cannot reach ctxlane channels or provider state. Runmill could implement this role in a future optional ASF integration. A direct vendor CLI backend or any backend that allows model-controlled subprocesses to inherit provider credentials is development-only and cannot support the production credential-isolation claim.
+The harness alone may receive the selected model-provider credential. It speaks the provider protocol and emits structured tool requests to the controller-owned executor. That executor runs requests in a credential-free sandbox that cannot reach ctxlane channels or provider state. Runmill could implement this role in a future optional ASF integration. A direct vendor CLI backend is development-only, as is any backend that lets model-controlled subprocesses inherit provider credentials. Neither can support the production credential-isolation claim.
 
 ## Audit retention and pruning
 
-Lease and authority events are append-only during their retention window and exclude credentials, credential paths, prompts, source content, raw model output, and unrestricted command arguments. Events use a monotonic per-lease sequence and include the immutable profile UID, display reference, authenticated caller, work-order digest reference, run, attempt, role, server-computed policy digest, fencing generation, timestamps, outcome, and stable reason code where applicable.
+Lease and authority events are append-only during their retention window. They exclude credentials, credential paths, prompts, source content, raw model output, and unrestricted command arguments. Events use a monotonic per-lease sequence. They include the immutable profile UID, display reference, authenticated caller, work-order digest reference, run, attempt, role, server-computed policy digest, fencing generation, timestamps, outcome, and a stable reason code where applicable.
 
 Phase 0 fixes local audit retention at seven days. Replay records have an
 independent minimum lifetime: the current store retains idempotency material
@@ -418,16 +512,16 @@ pruner is a store transaction, not filesystem deletion by age or name. It must:
 - emit an `audit.pruned` event with the cutoff, counts, time range, service generation, actor, and outcome, without including secrets;
 - fail atomically and visibly if the prune event cannot be committed.
 
-Local retention is not tamper-proof archival. Deployments requiring longer evidence or protection from a privileged host operator must export non-secret events to an external protected system before the seven-day cutoff; export design is outside Phase 0.
+Local retention is not tamper-proof archival. A deployment that needs longer evidence, or protection from a privileged host operator, must export non-secret events to an external protected system before the seven-day cutoff. Export design is outside Phase 0.
 
 The service also exposes a generation-local `ctxlane.service-metrics/v1`
-diagnostic projection. It contains only aggregate acquisition/readiness,
-principal-mismatch, caller-authentication, and cumulative-latency counters;
-there are no profile, principal, repository, caller, lease, request, prompt,
-credential, or execution-handle labels. The projection is an explicit local
-operator export seam, resets after service restart, and is never used as an
-authority or readiness input. Hosted telemetry and external audit-export
-transport remain unimplemented release work.
+diagnostic projection. It contains only aggregate counters for
+acquisition/readiness, principal mismatch, caller authentication, and
+cumulative latency. It carries no profile, principal, repository, caller,
+lease, request, prompt, credential, or execution-handle labels. The projection
+is an explicit local operator export seam. It resets after service restart and
+is never used as an authority or readiness input. Hosted telemetry and external
+audit-export transport remain unimplemented release work.
 
 ## Platform contract
 
@@ -441,14 +535,14 @@ This matrix does not remove or downgrade supported interactive CLI and TUI behav
 
 ## Implementation and qualification gates
 
-This Phase-0 document is complete when the contracts and threat boundaries are reviewable. It does not make the current binary production-ready. The immutable IDs, pure policy/digest contracts, strict canonical verifier primitive, and sealed authority/attestation checkpoint implement part of the first and third items below without wiring them into authority. Later phases must complete and prove, in dependency order:
+This Phase-0 document is complete when the contracts and threat boundaries are reviewable. That does not make the current binary production-ready. Some pieces already exist: the immutable IDs, the pure policy/digest contracts, the strict canonical verifier primitive, and the sealed authority/attestation checkpoint. They implement part of the first and third items below, without wiring them into authority. Later phases must complete and prove, in dependency order:
 
 1. A supported operator surface for automation policy and trust roots, plus service integration of the existing immutable profile UIDs, canonical signed-work-order verifier, stable refusal codes, and server-computed policy digests.
-2. The existing-binary Linux service, complete durable transactional lease/audit transitions, fencing, TTL, renewal acknowledgement, revocation, process recovery, retention, and audited pruning. The current schema-v4 store and explicit service cover acquisition projection, process journaling, recovery mechanics, bounded inspection, journaled renewal/close/revoke, readiness evaluation seams, and conservative fixed-fake execution admission; the production entrypoint has no activation resolver/provider adapter, so native provider execution, readiness qualification, and production qualification remain absent.
-3. An authenticated controller listener composed with the existing sealed Linux record receiver, execution channels, multiple-controller isolation, authenticated-channel STDIO MCP, the bounded tool schema, and the fixed structured fake-provider harness. The listener and MCP dispatcher are implemented but remain unqualified acquisition/readiness boundaries; execution channels and the credential-free fixed-fake bridge are connected only through crate-private qualification seams, not a production provider harness.
+2. The existing-binary Linux service, complete durable transactional lease/audit transitions, fencing, TTL, renewal acknowledgement, revocation, process recovery, retention, and audited pruning. The current schema-v4 store and explicit service cover acquisition projection, process journaling, recovery mechanics, bounded inspection, journaled renewal/close/revoke, readiness evaluation seams, and conservative fixed-fake execution admission. The production entrypoint has no activation resolver/provider adapter. Native provider execution, readiness qualification, and production qualification therefore remain absent.
+3. An authenticated controller listener composed with the existing sealed Linux record receiver, execution channels, multiple-controller isolation, authenticated-channel STDIO MCP, the bounded tool schema, and the fixed structured fake-provider harness. The listener and MCP dispatcher are implemented but remain unqualified acquisition/readiness boundaries. Execution channels and the credential-free fixed-fake bridge are connected only through crate-private qualification seams. They are not a production provider harness.
 4. Controller-neutral end-to-end integration proving that coding-agent and tool sandboxes cannot reach service channels, credentials, vendor homes, or unsupported execution surfaces, plus optional Runmill compatibility coverage.
 5. Native Claude and Codex provider identity qualification on protected Linux, including principal/workspace verification and per-lease state isolation.
 6. Crash-boundary failure injection, clock rollback, replay, signature tamper, caller spoof, executable replacement, cgroup mismatch, stale-generation, renewal-acknowledgement, concurrency, credential-search, pruning, and recovery tests.
 7. External security review, operational runbooks, support evidence, and explicit production-readiness sign-off.
 
-Linux production remains refused until every applicable gate passes. macOS remains development-only after those gates, and Windows and all other unsupported automation targets remain refused.
+Linux production remains refused until every applicable gate passes. macOS remains development-only even after those gates. Windows and all other unsupported automation targets remain refused.

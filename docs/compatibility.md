@@ -1,8 +1,8 @@
 # Compatibility and validation status
 
-This document distinguishes implemented behavior from evidence still required in each deployment. It does not promise compatibility with every past or future Claude Code or Codex release.
+This page separates what `ctxlane` implements from the evidence each deployment still has to collect for itself. It does not promise compatibility with every past or future Claude Code or Codex release.
 
-Distributed default builds are standalone-safe and omit unqualified `exec`, `leases`, `mcp`, `service`, and profile-automation mutation commands. Those experimental surfaces require a source build with the non-default `unqualified-automation` Cargo feature; read-only automation diagnostics and the secret-free profile automation projection remain available by default.
+The default builds we distribute are safe to run standalone. They leave out the unqualified `exec`, `leases`, `mcp`, `service`, and profile-automation mutation commands. Those experimental commands only exist in a source build with the non-default `unqualified-automation` Cargo feature. The read-only automation diagnostics and the secret-free profile automation projection are available by default.
 
 ## Build baseline
 
@@ -18,25 +18,39 @@ Distributed default builds are standalone-safe and omit unqualified `exec`, `lea
 | Terminal UI | Ratatui with Crossterm | renderer/state tests plus native PTY resize, exit, refusal, and restoration checks; deployment terminals still need qualification |
 | Coverage | regions/functions/lines | CI floors are 75%/60%/70%; see [Testing](testing.md) for the measured baseline and interpretation |
 
-CI configuration is an intended validation matrix, not proof that a given commit has passed until its workflow run is green. The OS matrix uses native GitHub-hosted runners. It does not qualify every architecture, distribution, terminal host, or vendor release. See [Testing](testing.md) for exact commands and test-layer limits.
+The CI configuration describes the validation matrix we intend to run. It proves nothing about a given commit until that commit's workflow run is green. The OS matrix runs on native GitHub-hosted runners, and it does not qualify every architecture, distribution, terminal host, or vendor release. See [Testing](testing.md) for the exact commands and the limits of each test layer.
 
-The config-v2 automation policy is operator-owned foundation and defaults to `eligible = false`. This release contains an explicit Linux-only `ctxlane service start/status/stop` boundary, a crate-private authenticated MCP dispatcher, and an optional Linux-only `ctxlane mcp serve --stdio` connector. Their code composition opens the owner-private coordinator/listener only on a qualified Linux service path and remains fail-closed for unqualified authority, stale markers, and unsupported targets; no production authority is claimed. It also contains a crate-internal Linux/macOS schema-v4 SQLite store foundation for request/replay, lifecycle mutation, four-dimensional capacity, process journaling, audit, retention pruning, lossless lease snapshots, redacted recovery enumeration, and terminal-only prior-generation recovery, plus a separate sealed authority/configuration, canonical Ed25519 proof, and caller-evidence checkpoint. The current execution bridge admits only a credential-free fixed fake harness and reports `production_qualified = false`; native provider execution remains open. A live service polls retained fake children and durably records an unexpected exit as worker-failed before releasing its fence/capacity; controlled shutdown still uses the same commit-before-signal path. Frozen schema-v1 is still migrated through v2; a synthetic resolved v1 row fails closed because v1 had no trustworthy persisted monotonic high-water or renewal anchor from which authority could be reconstructed. The store mutation API is private to its module and proves neither current config/readiness nor authority/controller-epoch freshness. Complete lease lifecycle wire operations, native provider-harness execution, protected live deployment, and host-reboot qualification remain open. The MCP connector is transport-only and remains unqualified; journaled lifecycle mutations still require fresh policy/resolver context, and execution requests receive redacted refusals. Ordinary CLI/TUI account switching and supported local vendor workflows remain standalone, with no ASF, Runmill, service, controller, MCP, lease-store, or authority-file dependency unless an operator explicitly selects the service boundary. ASF and Runmill remain optional examples of the controller-neutral future interfaces.
+The config-v2 automation policy is groundwork owned by the operator, and it defaults to `eligible = false`. Much of the automation work is still open, so this section is precise about what exists today.
+
+This release contains three service-side pieces: an explicit Linux-only `ctxlane service start/status/stop` boundary, a crate-private authenticated MCP dispatcher, and an optional Linux-only `ctxlane mcp serve --stdio` connector. As composed in code, they open the owner-private coordinator/listener only on a qualified Linux service path. They stay fail-closed for unqualified authority, stale markers, and unsupported targets. We make no claim of production authority.
+
+The release also contains a crate-internal SQLite store foundation (schema v4, Linux/macOS). It covers request/replay, lifecycle mutation, four-dimensional capacity, process journaling, audit, retention pruning, lossless lease snapshots, redacted recovery enumeration, and terminal-only prior-generation recovery. Separately, there is a sealed checkpoint for authority/configuration, canonical Ed25519 proof, and caller evidence.
+
+The current execution bridge accepts only a credential-free fixed fake harness, and it reports `production_qualified = false`. Native provider execution is still open. A live service polls the fake children it retains. If one exits unexpectedly, the service durably records it as worker-failed before releasing its fence and capacity. Controlled shutdown still uses the same commit-before-signal path.
+
+Frozen schema-v1 stores are still migrated through v2. A synthetic resolved v1 row fails closed, because v1 never persisted a trustworthy monotonic high-water mark or renewal anchor that authority could be rebuilt from. The store's mutation API is private to its module. It proves nothing about current config or readiness, or about how fresh the authority or controller epoch is.
+
+Still open: complete lease lifecycle wire operations, native provider-harness execution, protected live deployment, and host-reboot qualification. The MCP connector only carries transport and remains unqualified. Journaled lifecycle mutations still require fresh policy/resolver context, and execution requests get redacted refusals.
+
+None of this touches everyday use. Ordinary CLI/TUI account switching and supported local vendor workflows stay standalone. They have no dependency on ASF, Runmill, a service, a controller, MCP, a lease store, or an authority file, unless an operator explicitly chooses the service boundary. ASF and Runmill are optional examples of the controller-neutral interfaces planned for the future.
 
 ## Evidence classes
 
+We talk about three kinds of evidence:
+
 - **Automated contract evidence** uses temporary state, synthetic credentials, and fake vendor programs. It is safe for public CI.
-- **Revision evidence** is a green CI and release run for the exact commit or tag being evaluated.
+- **Revision evidence** is a green CI and release run for the exact commit or tag you're evaluating.
 - **Deployment qualification** uses approved real accounts, native OS services, and release identities. Keep this evidence in a protected system.
 
-The compiled native fake-vendor suite is process-level E2E evidence for the wrapper. It is not a live Claude or Codex test.
+The compiled native fake-vendor suite gives process-level E2E evidence for `ctxlane` itself. It is not a live Claude or Codex test.
 
 ### v0.2.0 release evidence
 
-The source CI and release workflow passed for the commit tagged as [v0.2.0](https://github.com/mikigraf/ctxlane/releases/tag/v0.2.0). The published platform archives, checksums, CycloneDX SBOM, Sigstore bundles, and GitHub provenance attestations were verified against that release. Authenticode, Apple Developer ID signing, and macOS notarization remain separate deployment requirements where an organization needs them.
+Source CI and the release workflow passed for the commit tagged [v0.2.0](https://github.com/mikigraf/ctxlane/releases/tag/v0.2.0). We verified the published platform archives, checksums, CycloneDX SBOM, Sigstore bundles, and GitHub provenance attestations against that release. Authenticode, Apple Developer ID signing, and macOS notarization are separate deployment requirements for organizations that need them.
 
 ## Vendor contracts
 
-`ctxlane` intentionally relies on documented public process contracts rather than pinning guessed vendor CLI versions:
+`ctxlane` relies on the vendors' documented public process contracts. We'd rather do that than pin vendor CLI versions based on guesses.
 
 | Contract | Automated coverage | Production qualification still required |
 | --- | --- | --- |
@@ -53,111 +67,122 @@ The source CI and release workflow passed for the commit tagged as [v0.2.0](http
 | Codex WIF enrollment metadata and fail-closed boundary | pure model/config validation, CLI ancestry/persistence, login/logout/run/env refusal, explicit credential-file checks, and doctor runtime-unqualified tests | native Codex WIF runtime is not implemented; after implementation, qualify identity/workspace binding, token-file safety, official version, exchange, refresh, expiry, and revocation |
 | native OS keyring | reference parsing, injected-secret routing, fail-before-access policy, and diagnostics | real store/read/delete, locked-store behavior, consent UI, and ACLs on each OS |
 
-On Windows, configured Claude and Codex executables must resolve to native `.exe` files. `.bat` and `.cmd` launchers are refused because Windows executes them through `cmd.exe`, which cannot preserve the wrapper's no-shell argument boundary.
+On Windows, the configured Claude and Codex executables must resolve to native `.exe` files. `.bat` and `.cmd` launchers are refused. Windows runs them through `cmd.exe`, and that would break the guarantee that no shell ever parses forwarded arguments.
 
-The implementation does not parse token claims or undocumented credential-cache formats. Account labels are masked configured hints. Claude organization pins are compared with fields exposed by the official local auth-status command, and Codex workspace pins are forced through official configuration; neither is independent cryptographic or remote-service verification. A successful Claude auth-status result is local route evidence only. The first successful model request is the remote credential check at that point in time.
+`ctxlane` doesn't parse token claims or undocumented credential-cache formats. Account labels are just configured hints, shown masked. Claude organization pins are compared with the fields that the official local auth-status command exposes. Codex workspace pins are enforced through official configuration. Neither one is independent cryptographic or remote-service verification. A successful Claude auth-status result only shows the local route. The first successful model request is the check that the credential works remotely, and only at that moment.
 
 ## Known boundaries
 
 ### Sealed automation authority checkpoint
 
-The read-only authority loader is internal future-service infrastructure, not
-a supported configuration feature. It validates a closed version-1 bounded
-owner-private regular file and trusted path, the expected installation UID and
-configured host identity, exact lowercase non-weak Ed25519 public keys, exact
-service limits, and exact controller
-tenant/key/profile/provider/environment/role/repository/workspace scopes plus
-TTL/session, authentication/isolation exception permissions, rate, and
-four-dimensional capacity ceilings. The verifier uses the published canonical signature message,
-canonical 64-byte unpadded base64url signatures, and strict Ed25519
-verification; its result is configuration-, caller-evidence-, assurance-, key-,
-message-, and authorization-bound and cannot be constructed outside the sealed
-module. Errors and views omit public-key material, signatures, executable
-paths, and tenant/profile/repository/workspace scope values; the redacted view
-exposes the non-secret installation/host identities and counts, while each
-controller entry exposes only its subject, assurance, and scope counts.
+The read-only authority loader is internal infrastructure for a future service.
+It is not a supported configuration feature. It validates:
 
-On macOS, this path requires an acknowledged configuration and an independent
-runtime opt-in, accepts only exact `local-development` scope, and is always
-classified as development-unqualified. On Linux, it requires atomic
-`SO_PEERPIDFD` (upstream Linux 6.5 or a qualified backport) and attests the
-connection opener using peer credentials, a retained live pidfd, stable
-process identity, an allowlisted non-writable single-link native executable and
-digest, and protected unified-cgroup/systemd placement. That connection-only
-evidence is verifier-ineligible. The sealed receiver requires a close-on-exec
-Unix `SOCK_SEQPACKET` channel, enables and reads back `SO_PASSCRED`, and accepts
-only one bounded record with one non-truncated matching `SCM_CREDENTIALS` item
-and no retained ancillary descriptors. It binds the exact payload to the
-revalidated opener before Linux verification. Windows and other targets refuse
-authority loading before deriving or reading the path.
+- a closed, bounded version-1 file that is an owner-private regular file on a
+  trusted path;
+- the expected installation UID and configured host identity;
+- exact lowercase, non-weak Ed25519 public keys;
+- exact service limits;
+- exact controller
+  tenant/key/profile/provider/environment/role/repository/workspace scopes,
+  plus TTL/session, authentication/isolation exception permissions, rate, and
+  four-dimensional capacity ceilings.
 
-The explicit Linux service/listener and crate-private MCP dispatcher now compose
-this authority checkpoint in code on the qualified service path. These remain
-implemented integration checkpoints, not a production authority qualification.
-The optional STDIO connector is transport-only; public MCP lifecycle mutation
-is refusal-only, while the private Linux service route is sealed behind the
-authenticated native channel and durable journal. The current provider bridge
-is only a credential-free fixed fake harness. The
-code observes procfs,
-cgroup v2/systemd placement, executable
-ownership and metadata, and pidfd state, but those observations still require
-native protected-deployment qualification. The trusted kernel, local filesystem
-semantics, authority owner, signing system, and controller executable remain in
-the trusted computing base. Loader/libraries, environment/arguments,
-memory/ptrace are not attested. Delegating an already-connected descriptor to a
-different writer is rejected by the opener/message PID match. The new cryptography
-and Linux socket dependencies compile at the Rust 1.89 MSRV and remain
-target-gated where applicable; native behavior still requires the matching OS
-job.
+The verifier uses the published canonical signature message, canonical 64-byte
+unpadded base64url signatures, and strict Ed25519 verification. Its result is
+bound to the configuration, caller evidence, assurance, key, message, and
+authorization, and nothing outside the sealed module can construct one.
+
+Errors and views leave out public-key material, signatures, executable paths,
+and tenant/profile/repository/workspace scope values. The redacted view shows
+the non-secret installation/host identities and counts. Each controller entry
+shows only its subject, assurance, and scope counts.
+
+On macOS, this path requires an acknowledged configuration and a separate
+runtime opt-in. It accepts only the exact `local-development` scope and is
+always classified as development-unqualified.
+
+On Linux, it requires atomic `SO_PEERPIDFD` (upstream Linux 6.5 or a qualified
+backport). It attests the process that opened the connection using peer
+credentials, a retained live pidfd, stable process identity, an allowlisted
+non-writable single-link native executable and its digest, and protected
+unified-cgroup/systemd placement. Evidence from the connection alone is not
+eligible for the verifier. The sealed receiver requires a close-on-exec Unix
+`SOCK_SEQPACKET` channel, and it enables `SO_PASSCRED` and reads it back. It
+accepts only one bounded record, carrying one non-truncated matching
+`SCM_CREDENTIALS` item and no retained ancillary descriptors. It binds the exact
+payload to the revalidated opener before Linux verification.
+
+Windows and other targets refuse to load authority before they derive or read
+the path.
+
+The explicit Linux service/listener and the crate-private MCP dispatcher now
+compose this authority checkpoint in code, on the qualified service path. They
+are implemented integration checkpoints. They are not a production authority
+qualification. The optional STDIO connector only carries transport. Public MCP
+lifecycle mutation only ever refuses, while the private Linux service route is
+sealed behind the authenticated native channel and the durable journal. The
+current provider bridge is only a credential-free fixed fake harness.
+
+The code observes procfs, cgroup v2/systemd placement, executable ownership and
+metadata, and pidfd state. Those observations still need native
+protected-deployment qualification. The trusted computing base still includes
+the kernel, local filesystem semantics, the authority owner, the signing system,
+and the controller executable. The loader and libraries, environment and
+arguments, and memory/ptrace are not attested. If an already-connected
+descriptor is handed to a different writer, the opener/message PID match rejects
+it. The new cryptography and Linux socket dependencies compile at the Rust 1.89
+MSRV and stay target-gated where that applies. Native behavior still needs the
+matching OS job.
 
 ### Claude on macOS
 
-`CLAUDE_CONFIG_DIR` is set for every Claude profile, but full switching of native Claude subscription logins stored by Claude in the macOS Keychain is not implemented or claimed. Use setup-token/API/WIF profiles, or separate OS identities when complete native-login separation is required.
+`CLAUDE_CONFIG_DIR` is set for every Claude profile. However, Claude stores native subscription logins in the macOS Keychain, and full switching of those logins is not implemented or claimed. Use setup-token/API/WIF profiles instead. If you need native logins fully separated, use separate OS identities.
 
 ### Codex keyring and auto modes
 
-Distinct `CODEX_HOME` directories provide explicit file-store separation. With `cli_auth_credentials_store = "keyring"` or `"auto"`, credential namespacing and isolation remain vendor/OS-defined. Qualify these modes before using multiple sensitive identities on one account.
+Each profile's separate `CODEX_HOME` directory gives explicit separation for the file store. With `cli_auth_credentials_store = "keyring"` or `"auto"`, how credentials are namespaced and isolated is up to the vendor and the OS. Qualify these modes before you put multiple sensitive identities on one account.
 
 ### Interactive keyrings
 
-Native keyrings may prompt for unlock or consent. `--non-interactive` therefore refuses credential reads, writes, and deletes in the keyring instead of assuming they will be silent. Headless Claude jobs should use WIF where it is available.
+Native keyrings may prompt for unlock or consent. Rather than assume a keyring call will be silent, `--non-interactive` refuses to read, write, or delete credentials in the keyring at all. Headless Claude jobs should use WIF where it's available.
 
 ### Guided setup
 
-`ctxlane init --guided` supports the exact `claude:personal` subscription-token path. It validates existing metadata, refuses incompatible profile reuse, invokes the official setup-token process, applies bounded input-safety checks without depending on an undocumented token prefix or length, and stores the captured credential in the OS keyring. It does not create a context. Public tests use synthetic input and a native fake vendor; they do not run a live Claude login, write to the host keyring, or make a model request.
+`ctxlane init --guided` supports exactly one path: the `claude:personal` subscription-token profile. It validates existing metadata and refuses to reuse an incompatible profile. It then runs the official setup-token process, checks the input with bounded safety checks that don't depend on an undocumented token prefix or length, and stores the captured credential in the OS keyring. It does not create a context. The public tests use synthetic input and a native fake vendor. They don't run a live Claude login, write to the host keyring, or make a model request.
 
 ### Repository settings
 
-To prevent a selected credential from being rerouted or exfiltrated, runs reject competing credential/endpoint settings and inspected startup repository command hooks. This can make a repository that intentionally uses a custom provider, MCP command, hook, or notification incompatible with `ctxlane run`. There is no bypass in `0.3.0`. Claude may still discover descendant `.claude` definitions after navigating or editing deeper paths during a live session; blocked `--add-dir` and subprocess credential scrubbing mitigate but do not eliminate that residual code-execution surface.
+To stop a selected credential from being rerouted or exfiltrated, runs reject competing credential/endpoint settings and any inspected repository command hooks that run at startup. The trade-off is that a repository which deliberately uses a custom provider, MCP command, hook, or notification may not work with `ctxlane run`. There is no bypass in `0.3.0`. During a live session, Claude may still discover `.claude` definitions deeper in the tree after it navigates to or edits those paths. Blocking `--add-dir` and scrubbing subprocess credentials reduce that remaining code-execution risk, but they don't eliminate it.
 
 ### Schema migration
 
-The current configuration schema is version `2`; `state.toml` remains version `1`. On the first coordinated normal load or mutation, a valid config-schema-v1 file is upgraded under the exclusive metadata/config locks and replaced atomically. The upgrade creates one immutable installation UID, derives immutable profile UIDs from that installation UID, the provider, and each immutable managed state leaf identity, and adds a validated automation policy with `eligible = false` to every profile. A diagnostic-only read can validate a non-authoritative in-memory projection without writing it. Unknown schema versions and invalid or unknown fields fail closed.
+The configuration schema is currently version `2`, and `state.toml` is still version `1`. The first coordinated normal load or mutation upgrades a valid config-schema-v1 file while holding the exclusive metadata/config locks, and replaces it atomically. The upgrade creates one immutable installation UID. It derives immutable profile UIDs from that installation UID, the provider, and each immutable managed state leaf identity. It also adds a validated automation policy with `eligible = false` to every profile. A read that is only for diagnostics can validate a non-authoritative in-memory projection without writing it. Unknown schema versions and invalid or unknown fields fail closed.
 
-This is a one-way format transition: there is no config-v2-to-v1 downgrade, and an older binary that only understands config schema v1 must not be used after the upgrade. The explicit copy-only `ctxlane migrate aictx` application-store flow is separate; see [Migration from v0.1](migration-from-v0.1.md). Legacy metadata and vendor state remain in the source store for rollback, and migration coordination may create or normalize advisory profile lock files there.
+The format change only goes one way. There is no config-v2-to-v1 downgrade, and once the upgrade has happened, you must not use an older binary that only understands config schema v1. The explicit, copy-only `ctxlane migrate aictx` application-store flow is a separate thing; see [Migration from v0.1](migration-from-v0.1.md). Legacy metadata and vendor state stay in the source store so you can roll back. Coordinating the migration may create or normalize advisory profile lock files there.
 
 ## Qualification checklist
 
-This checklist qualifies the supported interactive wrapper only. It does not
-enable or qualify the sealed automation checkpoint; that requires a future
-listener, lifecycle integration, execution boundary, and the protected Linux
+This checklist covers only the supported interactive wrapper. It does not
+enable or qualify the sealed automation checkpoint. That would need a future
+listener, lifecycle integration, an execution boundary, and the protected Linux
 evidence listed above.
 
-Before enabling a new OS/vendor version combination:
+Before you enable a new combination of OS and vendor version:
 
 1. Install official vendor CLIs through your approved channel.
-2. Run interactive `ctxlane doctor --json` and record the reviewed report without recording secrets. In `--non-interactive` mode, static OS-keyring reads are skipped with a warning; this is not static-credential readiness evidence.
-3. Exercise login, status, one harmless request, logout, and re-login for each runnable supported auth mode. Codex WIF is enrollment-only and must remain excluded until its native runtime is implemented and qualified.
+2. Run `ctxlane doctor --json` interactively, review the report, and record it without any secrets. In `--non-interactive` mode, static OS-keyring reads are skipped with a warning, so that run is not evidence that static credentials are ready.
+3. For each supported auth mode that can run, go through login, status, one harmless request, logout, and login again. Codex WIF is enrollment-only; leave it out until its native runtime is implemented and qualified.
 4. Confirm the expected vendor account/workspace and billing domain using vendor-supported status/account controls.
-5. Seed deliberately conflicting parent environment variables and verify the selected identity still wins.
+5. Set parent environment variables that deliberately conflict, and verify that the selected identity still wins.
 6. Test a locked native keyring and a missing or denied keyring item.
-7. Run two distinct profiles concurrently and verify their state does not cross.
+7. Run two different profiles at the same time and verify their state stays separate.
 8. Validate remote revocation and employee/offboarding procedures outside `ctxlane`.
-9. For CI, prove fork/untrusted triggers cannot enter the credential-bearing job.
+9. For CI, prove that fork or untrusted triggers can't reach the job that holds credentials.
 10. On Windows, test the installed native vendor `.exe`, user ACLs, console/PTY restoration, and process exit behavior.
 11. For a release, verify checksums, SBOM, Sigstore bundle, and provenance. Qualify Authenticode, Apple signing, and macOS notarization separately where required.
 
-Record the tested vendor version and date in deployment evidence rather than hard-coding a speculative compatibility range here.
+Record the vendor version you tested and the date in your deployment evidence. We don't hard-code a speculative compatibility range on this page.
 
 ## Upstream references
 

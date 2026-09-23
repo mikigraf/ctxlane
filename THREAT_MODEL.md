@@ -2,17 +2,27 @@
 
 ## Security objective
 
-`ctxlane` reduces accidental account, identity, and billing crossover when one OS user runs the official Claude Code and Codex CLIs for personal, work, or automation. It aims to ensure that only the selected credential and isolated state reach the selected vendor child process.
+`ctxlane` reduces accidental account, identity, and billing crossover when one OS user runs the official Claude Code and Codex CLIs for personal, work, or automation use. Its goal is that only the selected credential and isolated state reach the selected vendor child process.
 
-The primary protected assets are API keys, subscription/setup tokens, Codex access tokens, vendor-managed OAuth state, WIF identity tokens, the integrity of profile/context selection, and the integrity of future automation authority configuration, trust roots, and signed authorizations.
+The primary protected assets are credentials and the integrity of selection and authority. The credentials are API keys, subscription/setup tokens, Codex access tokens, vendor-managed OAuth state, and WIF identity tokens. Integrity covers profile/context selection, and also future automation authority configuration, trust roots, and signed authorizations.
 
 ### Automation implementation status
 
-The current code remains a local CLI/TUI plus an explicitly unqualified automation checkpoint, not a production automation identity plane. The checkpoint now contains an owner-private Linux service/listener, authenticated `SOCK_SEQPACKET` record receiver, bounded MCP/STDIO adapter, schema-v4 lease/process/session journal, recovery writers, readiness and authority seams, and a credential-free fixed fake-harness bridge. These components are fail-closed and tested, but the shipped runtime has no qualified provider harness, controller/Runmill integration, native provider principal verification, tool sandbox, or protected deployment qualification. The authority verifier and store mutations remain crate-private and require current policy/readiness/controller context; the fake bridge reports `production_qualified = false`. `--trusted-runner` remains an assertion for existing CLI flows and never grants production automation authority.
+The current code is a local CLI/TUI plus an explicitly unqualified automation checkpoint. It is not a production automation identity plane. The checkpoint contains:
 
-The authority loader is crate-internal and read-only. It accepts only a closed version-1, owner-private regular `config/automation-authority.toml` of at most 1 MiB, binds the prepared state to the expected installation UID and configured host identity, and requires strict Ed25519 keys plus exact service limits and non-empty controller scopes, authentication/isolation exception permissions, rates, capacities, and lifetime ceilings. No supported command creates, edits, displays, or consumes this file. Ordinary CLI/TUI paths never derive or open it.
+- an owner-private Linux service/listener;
+- an authenticated `SOCK_SEQPACKET` record receiver;
+- a bounded MCP/STDIO adapter;
+- a schema-v4 lease/process/session journal;
+- recovery writers;
+- readiness and authority seams;
+- a credential-free fixed fake-harness bridge.
 
-[Automation identity plane](docs/automation-identity-plane.md) records the Phase-0 security and architecture contract for later implementation. Until the later service, integration, native-provider, recovery, and negative-security phases pass their release gates, no deployment of the current code may claim production automation isolation on Linux, macOS, or Windows.
+These components are fail-closed and tested. The shipped runtime still has no qualified provider harness, no controller/Runmill integration, no native provider principal verification, no tool sandbox, and no protected deployment qualification. The authority verifier and store mutations remain crate-private, and they require current policy/readiness/controller context. The fake bridge reports `production_qualified = false`. `--trusted-runner` remains an assertion for existing CLI flows. It never grants production automation authority.
+
+The authority loader is crate-internal and read-only. The only file it accepts is a closed version-1, owner-private regular `config/automation-authority.toml` of at most 1 MiB. It binds the prepared state to the expected installation UID and configured host identity. It requires strict Ed25519 keys plus exact service limits and non-empty controller scopes, authentication/isolation exception permissions, rates, capacities, and lifetime ceilings. No supported command creates, edits, displays, or consumes this file. Ordinary CLI/TUI paths never derive or open it.
+
+[Automation identity plane](docs/automation-identity-plane.md) records the Phase-0 security and architecture contract for later implementation. The later service, integration, native-provider, recovery, and negative-security phases each have release gates. Until they pass, no deployment of the current code may claim production automation isolation on Linux, macOS, or Windows.
 
 ## Trust boundary
 
@@ -24,11 +34,11 @@ Trusted components:
 - the upstream identity provider and official Claude client for WIF;
 - user-owned global `ctxlane` metadata.
 
-If the sealed automation checkpoint is exercised by future service code, its
-trusted computing base also includes the operator-controlled authority file
-and signing system and, on Linux, the kernel, procfs, cgroup v2/systemd
-deployment, protected local filesystem semantics, and allowlisted controller
-executable.
+If future service code exercises the sealed automation checkpoint, its
+trusted computing base grows. It also includes the operator-controlled
+authority file and signing system. On Linux it further includes the kernel,
+procfs, the cgroup v2/systemd deployment, protected local filesystem
+semantics, and the allowlisted controller executable.
 
 Untrusted or potentially hostile inputs:
 
@@ -57,7 +67,28 @@ Untrusted or potentially hostile inputs:
 
 ## Phase-0 automation threats
 
-The controls in this table are production requirements, not a claim that the current implementation is qualified. The checkpoint implements strict authority/signature primitives, macOS development-only evidence, Linux connection-origin and payload-bound message attestation, an owner-private listener, bounded MCP dispatch, schema-v4 lifecycle/process/recovery transactions, pidfd-bound supervision primitives, and a credential-free fake-harness bridge. It still lacks a qualified controller/Runmill transport and authority resolver, native provider harness and principal verification, tool sandbox isolation, protected deployment qualification, and end-to-end failure-injection evidence. The detailed authority matrix and release gates are in [Automation identity plane](docs/automation-identity-plane.md).
+The controls in this table are production requirements. They are not a claim that the current implementation is qualified.
+
+The checkpoint implements:
+
+- strict authority/signature primitives;
+- macOS development-only evidence;
+- Linux connection-origin and payload-bound message attestation;
+- an owner-private listener;
+- bounded MCP dispatch;
+- schema-v4 lifecycle/process/recovery transactions;
+- pidfd-bound supervision primitives;
+- a credential-free fake-harness bridge.
+
+It still lacks:
+
+- a qualified controller/Runmill transport and authority resolver;
+- native provider harness and principal verification;
+- tool sandbox isolation;
+- protected deployment qualification;
+- end-to-end failure-injection evidence.
+
+The detailed authority matrix and release gates are in [Automation identity plane](docs/automation-identity-plane.md).
 
 | Threat | Consequence | Required control before production | Residual risk |
 | --- | --- | --- | --- |
@@ -92,24 +123,24 @@ OS keyrings are useful at-rest storage, not a sandbox from code already executin
 
 The internal automation journal assumes an owner-controlled local filesystem.
 Its SQLite WAL, file permissions, integrity checks, and service lock do not make
-it tamper-proof against the same user, root, or copied database files, and do
-not establish safe operation on NFS or another network filesystem. Ordinary
-CLI/TUI paths do not open the journal, so a corrupt or unavailable automation
-store must not reduce standalone account-switching availability.
+it tamper-proof against the same user, root, or copied database files. They also
+do not establish safe operation on NFS or another network filesystem. Ordinary
+CLI/TUI paths do not open the journal. A corrupt or unavailable automation store
+therefore must not reduce standalone account-switching availability.
 
 The separate internal authority file has the same standalone boundary. Its
-loader validates the private path and bounded file without creating or writing
-it, but cannot defend against its owning account, root, kernel compromise, or
-filesystem behavior outside the qualified deployment model. On Windows and
-other unsupported targets, authority loading refuses before deriving or
-reading the path. A corrupt or unavailable authority file must not reduce
-ordinary CLI/TUI availability.
+loader validates the private path and the bounded file, and never creates or
+writes it. The loader cannot defend against its owning account, root, kernel
+compromise, or filesystem behavior outside the qualified deployment model. On
+Windows and other unsupported targets, authority loading refuses before it
+derives or reads the path. A corrupt or unavailable authority file must not
+reduce ordinary CLI/TUI availability.
 
 ## Secret lifecycle
 
-Static credentials are resolved immediately before a vendor operation and held in a `SecretString`; selected credentials are scoped to the child environment or written to official Codex login stdin. Official Codex login can persist a second copy in the profile's configured vendor credential store. File-backed copies live under the isolated private `CODEX_HOME`; keyring/auto behavior is vendor- and OS-defined. Detached vendor-state directories may therefore remain credential-bearing. The wrapper avoids logging values and drops its local secret objects after use.
+Static credentials are resolved immediately before a vendor operation and held in a `SecretString`. Selected credentials are scoped to the child environment or written to official Codex login stdin. Official Codex login can persist a second copy in the profile's configured vendor credential store. File-backed copies live under the isolated private `CODEX_HOME`; keyring/auto behavior is defined by the vendor and the OS. Detached vendor-state directories may therefore still hold credentials. The wrapper avoids logging values and drops its local secret objects after use.
 
-This is lifetime minimization, not a claim of perfect memory zeroization. Rust libraries, the OS, vendor child, allocators, or crash facilities may copy data. Disable core dumps and process tracing where the deployment requires it, and prefer short-lived workload identity over static bearer tokens.
+This minimizes how long secrets live. It does not claim perfect memory zeroization. Rust libraries, the OS, vendor child, allocators, or crash facilities may copy data. Disable core dumps and process tracing where the deployment requires it, and prefer short-lived workload identity over static bearer tokens.
 
 ## Security invariants
 
@@ -124,12 +155,12 @@ Changes should preserve these invariants:
 7. fail closed on malformed/uninspectable security-sensitive files and unavailable credentials;
 8. preserve vendor exit behavior without exposing secrets.
 
-Production automation must additionally preserve these invariants. The sealed
-checkpoint enforces parts of items 9 and 10 as non-authoritative evidence, but
-the complete invariants remain future service requirements:
+Production automation must also preserve the invariants below. The sealed
+checkpoint enforces parts of items 9 and 10 as non-authoritative evidence. The
+complete invariants remain future service requirements:
 
 9. no production authority from `--trusted-runner`, active contexts, directory bindings, repository input, STDIO parentage, or client-asserted identity/policy fields;
-10. no activated or resolved lease authority without an authenticated, operator-trusted Linux controller whose current frame credentials match its retained live identity, a verified signed-work-order authorization, an immutable profile UID, and a server-computed effective policy digest; connection-origin evidence, `REQUESTED`, and `REFUSED` records carry no execution authority;
+10. no activated or resolved lease authority without all of: an authenticated, operator-trusted Linux controller whose current frame credentials match its retained live identity; a verified signed-work-order authorization; an immutable profile UID; and a server-computed effective policy digest. Connection-origin evidence, `REQUESTED`, and `REFUSED` records carry no execution authority;
 11. no shared mutable vendor home across concurrent leases and no stale-generation harness after renewal, revocation, or expiration;
 12. no credential, credential path, vendor-home path, reconstructed environment, or arbitrary executable returned or selected through MCP;
 13. no production harness launch except the operator-configured fixed structured harness, with model-proposed tool execution kept in a controller-owned credential-free sandbox;
@@ -137,4 +168,4 @@ the complete invariants remain future service requirements:
 
 ## Review triggers
 
-Revisit this model when a release adds a provider, credential storage mechanism, repository configuration, custom endpoint, OAuth/cache parser, automation service or transport, controller-authentication mechanism, work-order signature format, lease store, provider harness, telemetry, self-update mechanism, or a bypass for repository settings. Also review whenever vendor credential precedence or storage contracts change.
+Revisit this model when a release adds any of the following: a provider, credential storage mechanism, repository configuration, custom endpoint, OAuth/cache parser, automation service or transport, controller-authentication mechanism, work-order signature format, lease store, provider harness, telemetry, self-update mechanism, or a bypass for repository settings. Review it again whenever vendor credential precedence or storage contracts change.

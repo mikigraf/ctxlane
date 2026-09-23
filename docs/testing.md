@@ -1,16 +1,16 @@
 # Testing
 
-This page explains what the repository tests prove and what still needs private deployment qualification.
+This page covers what the repository's tests actually prove, and what still has to be qualified privately in a real deployment.
 
 ## Evidence model
 
-`ctxlane` uses three kinds of evidence:
+We rely on three kinds of evidence for `ctxlane`:
 
-1. **Automated tests** check the wrapper with synthetic data, temporary directories, and fake vendor programs. They do not use a network or a real credential.
-2. **CI results** show that one committed revision passed the configured jobs. A workflow file by itself is not proof that a revision passed.
-3. **Deployment qualification** checks real accounts, operating-system services, and release controls in the environment where `ctxlane` will run. This evidence is private and manual unless an organization supplies its own protected test system.
+1. Automated tests exercise the wrapper with synthetic data, temporary directories, and fake vendor programs. They never touch the network or a real credential.
+2. CI results show that one committed revision passed the configured jobs. Having a workflow file doesn't prove anything on its own; only a recorded run does.
+3. Deployment qualification checks real accounts, operating-system services, and release controls in the environment where `ctxlane` will run. This evidence is private and manual, unless an organization supplies its own protected test system.
 
-In this project, “automated end to end” means that the compiled `ctxlane` binary starts a compiled native fake-vendor process and verifies selected local contracts through the operating-system process boundary. It does not mean that a test contacted Claude or Codex. The ordinary CLI/TUI suites are standalone and do not start or require a service, controller, MCP server, ASF, or Runmill.
+When we say “automated end to end” here, we mean something narrow: the compiled `ctxlane` binary starts a compiled native fake-vendor process, and the test checks selected local contracts across the operating-system process boundary. No test contacts Claude or Codex. The ordinary CLI/TUI suites are standalone. They don't start or need a service, controller, MCP server, ASF, or Runmill.
 
 ## Automated layers
 
@@ -33,25 +33,44 @@ In this project, “automated end to end” means that the compiled `ctxlane` bi
 | Toolchain and OS matrix | `.github/workflows/ci.yml` | Rust 1.89 check/tests on Linux and pinned Rust tests on native Linux, macOS, and Windows runners; the Linux job separately requires working `SO_PEERPIDFD` rather than accepting the old-kernel skip |
 | Security and release gates | `.github/workflows/ci.yml`, `.github/workflows/release.yml` | formatting, Clippy, rustdoc tests, package creation, dependency policy, full-history secret scanning, checksums, SBOM generation, Sigstore bundles, and GitHub provenance |
 
-The Unix runner suite uses shell fixtures and is disabled on Windows. The native fake-vendor and CLI suites provide process coverage without a shell fixture. Platform-gated code still needs a native job on the matching operating system.
+The Unix runner suite depends on shell fixtures, so it's disabled on Windows. The native fake-vendor and CLI suites give process coverage there without a shell fixture. Platform-gated code still needs a native job on the operating system it targets.
 
-Deterministic TUI tests cover editor input, its ordinary supported profile-auth forms and Claude WIF form, form navigation, and non-disclosure of stored identity metadata. Codex WIF enrollment and authority-field editing are intentionally absent from the dashboard. Separate temporary-root lifecycle tests cover the metadata mutations without reading a host keyring or starting a vendor CLI. The real dashboard PTY suite drives a metadata-only profile through Add, Edit, Rename, and Remove, reloads persisted configuration after every transition, proves its secret reference is never rendered, and verifies terminal restoration. It does not call login, logout, a vendor process, or a native keyring.
+The deterministic TUI tests cover editor input, the ordinary supported profile-auth forms, the Claude WIF form, form navigation, and non-disclosure of stored identity metadata. The dashboard deliberately has no Codex WIF enrollment and no authority-field editing. Separate temporary-root lifecycle tests cover the metadata mutations without reading a host keyring or starting a vendor CLI.
 
-The Claude static-auth contracts prove that the selected credential reaches the expected local `claude auth status --json` route. They do not make a model request. The public suite therefore cannot prove remote credential validity; that evidence starts with a successful request in the protected qualification environment.
+The real dashboard PTY suite takes a metadata-only profile through Add, Edit, Rename, and Remove. After every transition it reloads the persisted configuration. It also proves the profile's secret reference is never rendered and checks that the terminal is restored. It never calls login, logout, a vendor process, or a native keyring.
 
-The Codex WIF contracts prove only strict metadata enrollment and validation, immutable persistence, fail-closed `login`, `logout`, `run`, and `env` boundaries, and doctor runtime refusal without a Codex token probe. They distinguish pure config-shape validation from the enrollment-time Git-worktree-ancestry check and the explicit credential-check file probe. The login/logout/run paths refuse before token-path-derived filesystem inspection or vendor launch; `env` refuses before exporting an unsupported `CODEX_HOME`. These contracts do not prove a native Codex WIF environment contract, token exchange, principal/workspace verification, or workload qualification; that runtime does not exist in this release.
+The Claude static-auth contracts prove that the selected credential reaches the expected local `claude auth status --json` route. They don't make a model request, so the public suite can't tell you whether the credential is valid remotely. That evidence only starts with a successful request in the protected qualification environment.
 
-The automation wire/schema and pure policy/lease-domain tests prove data shape, authority intersection, replay, deadline, fencing, renewal, and state-machine invariants. The sealed authority tests additionally prove the strict file/configuration boundary, canonical Ed25519 proof primitive, exact controller scoping, and platform-specific evidence classifications. On macOS, the end-to-end internal proof path requires both configuration acknowledgement and runtime opt-in and signs an exact `local-development` authorization; it is always development-unqualified. On Linux, native CI exercises kernel peer credentials and requires atomic `SO_PEERPIDFD`; pure parser and matcher negatives cover duplicate process IDs, exact live states, credential changes, executable path/digest/device/inode changes, unified-cgroup syntax and exact configured path, while a one-field-at-a-time test covers every retained executable metadata field. Connection-only evidence remains verifier-ineligible. The Linux record tests require a close-on-exec `SOCK_SEQPACKET` channel, verified `SO_PASSCRED`, exactly one matching non-truncated `SCM_CREDENTIALS` item, closure and rejection of `SCM_RIGHTS`, bounded payloads, and a payload-specific proof binding. The native Windows job tests the shared unsupported-target zero-filesystem refusal path; other unsupported targets are not qualified.
+The Codex WIF contracts prove only a narrow set of things: strict metadata enrollment and validation, immutable persistence, fail-closed `login`, `logout`, `run`, and `env` boundaries, and doctor's runtime refusal without a Codex token probe. They keep three things apart: pure config-shape validation, the Git-worktree-ancestry check done at enrollment, and the explicit credential-check file probe.
 
-The separate sealed-store tests prove the internal durable request/replay and lifecycle transaction boundary, mutation-on-error persistence, capacity accounting and resource-lock compatibility, bounded retention/pruning, and a conservative terminal-only recovery gate on supported local filesystems. They do not prove that the policy or authority input is fresh: the raw mutation methods remain store-private, while renewal, close, and revoke are exposed only through journaled service facades that still require a current resolver/policy context. Together these foundations still do not provide a production-qualified provider harness, controller, cross-generation resume, or complete crash recovery. The authenticated service/MCP checkpoint is bounded and unqualified; its projections never expose execution handles, row versions, or credentials.
+The login/logout/run paths refuse before any filesystem inspection derived from the token path, and before any vendor launch. `env` refuses before it would export an unsupported `CODEX_HOME`. None of this proves a native Codex WIF environment contract, token exchange, principal/workspace verification, or workload qualification. That runtime doesn't exist in this release.
 
-Store tests use temporary local roots. They do not qualify SQLite WAL operation on NFS or another network filesystem. Linux deployment code must eventually verify a supported local-filesystem environment before opening the production service; macOS remains development-only, and Windows and other unsupported store stubs must fail before filesystem access.
+The automation wire/schema tests and the pure policy/lease-domain tests prove data shape, authority intersection, replay, deadline, fencing, renewal, and state-machine invariants. The sealed authority tests go further. They prove the strict file/configuration boundary, the canonical Ed25519 proof primitive, exact controller scoping, and the platform-specific evidence classifications.
 
-Doctor policy-view tests may assert disabled/eligible levels, warnings for either explicit exception acknowledgement, and environment/role/caller counts. They must not render the underlying scope values, and those checks do not claim lease readiness.
+On macOS, the end-to-end internal proof path needs both a configuration acknowledgement and a runtime opt-in, and it signs an exact `local-development` authorization. It is always development-unqualified.
+
+On Linux, native CI exercises kernel peer credentials and requires atomic `SO_PEERPIDFD`. Pure parser and matcher negatives cover duplicate process IDs, exact live states, credential changes, changes to the executable's path, digest, device, or inode, unified-cgroup syntax, and the exact configured path. A separate one-field-at-a-time test covers every retained executable metadata field. Connection-only evidence is still not eligible for the verifier. The Linux record tests require:
+
+- a close-on-exec `SOCK_SEQPACKET` channel
+- verified `SO_PASSCRED`
+- exactly one matching, non-truncated `SCM_CREDENTIALS` item
+- closure and rejection of `SCM_RIGHTS`
+- bounded payloads
+- a proof binding specific to the payload
+
+The native Windows job tests the shared zero-filesystem refusal path for unsupported targets. Other unsupported targets are not qualified.
+
+The sealed-store tests are separate. On supported local filesystems they prove the internal durable request/replay and lifecycle transaction boundary, persistence of mutations made on the error path, capacity accounting, resource-lock compatibility, bounded retention and pruning, and a conservative terminal-only recovery gate.
+
+They don't prove that the policy or authority input is fresh. The raw mutation methods stay private to the store. Renewal, close, and revoke are exposed only through journaled service facades, and those still need a current resolver/policy context. Even taken together, these foundations don't give you a production-qualified provider harness, a controller, cross-generation resume, or complete crash recovery. The authenticated service/MCP checkpoint is bounded and unqualified. Its projections never expose execution handles, row versions, or credentials.
+
+Store tests run in temporary local roots, so they say nothing about SQLite WAL on NFS or any other network filesystem. Before it opens the production service, Linux deployment code will eventually have to verify that it's on a supported local filesystem. macOS stays development-only. Windows and the other unsupported store stubs must fail before they touch the filesystem.
+
+Doctor policy-view tests may assert disabled/eligible levels, warnings for either explicit exception acknowledgement, and environment/role/caller counts. They must not render the underlying scope values. Passing them says nothing about lease readiness.
 
 ## Run the checks
 
-Run the same local quality checks used by CI:
+These are the same local quality checks CI runs:
 
 ```bash
 cargo fmt --all -- --check
@@ -60,19 +79,19 @@ cargo test --all-targets --all-features --locked
 cargo test --doc --locked
 ```
 
-CI also creates an isolated pinned Python environment from the hash-locked
+CI also builds an isolated, pinned Python environment from the hash-locked
 `schemas/tests/requirements.txt` file and runs:
 
 ```bash
 python3 schemas/tests/validate_contracts.py
 ```
 
-That gate validates every published example and negative invariant against the
-actual Draft 2020-12 schemas and verifies the public Ed25519 signing vector.
+That gate checks every published example and negative invariant against the
+real Draft 2020-12 schemas, and verifies the public Ed25519 signing vector.
 
-`--all-features` enables the compiled `ctxlane-test-vendor` fixture. Default builds and installs exclude it. The feature exists only for repository tests; do not use `cargo install --all-features --bins` for a production installation because that explicit command also builds the fixture target.
+`--all-features` turns on the compiled `ctxlane-test-vendor` fixture. Default builds and installs leave it out. The feature exists only for repository tests. Don't use `cargo install --all-features --bins` for a production install, because that command builds the fixture target too.
 
-Run one integration layer while developing:
+While you're developing, you can run a single integration layer:
 
 ```bash
 cargo test --locked --test cli_workflow
@@ -92,15 +111,16 @@ cargo test --locked --test tui_pty
 cargo test --locked --features test-fixtures --test setup_token_pty
 ```
 
-Run the sealed authority suites directly with:
+To run the sealed authority suites directly:
 
 ```bash
 cargo test --locked --lib automation::authority
 cargo test --locked --lib automation::attestation
 ```
 
-On a native Linux host whose kernel must qualify for the future deployment
-floor, require `SO_PEERPIDFD` instead of allowing the old-kernel test skip:
+If you're on a native Linux host whose kernel has to qualify for the future
+deployment floor, require `SO_PEERPIDFD` rather than allowing the old-kernel
+test skip:
 
 ```bash
 CTXLANE_REQUIRE_SO_PEERPIDFD=1 cargo test --locked --lib \
@@ -108,8 +128,8 @@ CTXLANE_REQUIRE_SO_PEERPIDFD=1 cargo test --locked --lib \
   -- --exact
 ```
 
-Upstream `SO_PEERPIDFD` requires Linux 6.5 or newer; a deployment using a
-vendor backport must qualify that exact kernel. Also run the Linux-only
+Upstream `SO_PEERPIDFD` needs Linux 6.5 or newer. If a deployment relies on a
+vendor backport, that exact kernel has to be qualified. Also run the Linux-only
 authenticated-record tests:
 
 ```bash
@@ -117,14 +137,14 @@ cargo test --locked --lib \
   automation::attestation::linux::channel::tests
 ```
 
-These tests prove socket-option availability, retained pidfd identity, and the
-sealed `SOCK_SEQPACKET`/`SO_PASSCRED` record checks on that host. They do not
-prove private socket placement, listener behavior, service composition, or
-production authority.
+On that host, these tests prove that the socket option is available, that the
+pidfd identity is retained, and that the sealed `SOCK_SEQPACKET`/`SO_PASSCRED`
+record checks hold. They don't prove private socket placement, listener
+behavior, service composition, or production authority.
 
-On Windows, also run `cargo test --locked --test migration_windows` for the native junction/reparse-point contract. `runner_contract` and `setup_token_pty` contain no tests on Windows because those files are Unix-only. Do not treat those empty results as Windows runner or setup-token terminal coverage; the native fake-vendor, migration, and CLI suites still run there.
+On Windows, also run `cargo test --locked --test migration_windows` for the native junction/reparse-point contract. `runner_contract` and `setup_token_pty` are Unix-only, so on Windows they contain no tests. Don't read those empty results as Windows coverage for the runner or the setup-token terminal. The native fake-vendor, migration, and CLI suites do still run there.
 
-Check the minimum supported Rust version separately:
+Check the minimum supported Rust version on its own:
 
 ```bash
 rustup toolchain install 1.89.0
@@ -132,11 +152,11 @@ cargo +1.89.0 check --all-targets --all-features --locked
 cargo +1.89.0 test --all-targets --all-features --locked
 ```
 
-The repository toolchain is pinned in `rust-toolchain.toml`. The CI OS matrix uses native GitHub-hosted runners; it is not a promise for every architecture, distribution, terminal, or vendor release.
+The repository toolchain is pinned in `rust-toolchain.toml`. The CI OS matrix runs on native GitHub-hosted runners. That's what it covers; it isn't a promise about every architecture, distribution, terminal, or vendor release.
 
 ## Coverage
 
-CI measures region, function, and line coverage with Rust 1.97.1, `llvm-tools-preview`, and `cargo-llvm-cov` 0.9.0:
+CI measures region, function, and line coverage using Rust 1.97.1, `llvm-tools-preview`, and `cargo-llvm-cov` 0.9.0:
 
 ```bash
 rustup component add llvm-tools-preview --toolchain 1.97.1
@@ -148,15 +168,15 @@ CI=true GITHUB_EVENT_NAME=push cargo +1.97.1 llvm-cov \
   --fail-under-regions 75
 ```
 
-For commit `d28a8a7` on macOS arm64 on 2026-08-21, the exact command above used Rust 1.97.1 and `cargo-llvm-cov` 0.9.0, ran 159 tests, and recorded 79.47% region coverage, 63.81% function coverage, and 76.59% line coverage. The enforced floors are 75%, 60%, and 70%, respectively. Platform gating changes the test count and compiled lines on Windows and Linux. Use the hosted CI and coverage reports for the exact published revision as final release evidence.
+One data point: on 2026-08-21, for commit `d28a8a7` on macOS arm64, the exact command above (Rust 1.97.1, `cargo-llvm-cov` 0.9.0) ran 159 tests and recorded 79.47% region coverage, 63.81% function coverage, and 76.59% line coverage. The enforced floors are 75%, 60%, and 70%, respectively. Platform gating changes the test count and the compiled lines on Windows and Linux. For final release evidence, use the hosted CI and coverage reports for the exact published revision.
 
-Coverage is a map of exercised Rust code, not a security score or a provider compatibility claim. Host-only reports do not include code compiled only for another operating system. Record the revision, OS, architecture, Rust version, command, and tool version with every final published measurement. Stable Rust region instrumentation does not provide a reliable branch percentage, so do not present an empty branch column as complete branch coverage.
+Treat coverage as a map of which Rust code ran. It isn't a security score, and it isn't a claim about provider compatibility. A host-only report leaves out code that only compiles for another operating system. Every final published measurement should record the revision, OS, architecture, Rust version, command, and tool version. Stable Rust's region instrumentation can't give a reliable branch percentage, so don't present an empty branch column as full branch coverage.
 
 ## P0 negative-security evidence
 
-The following matrix is the current local evidence for the identity-plane P0
-security and reliability cases. “Local” means synthetic, offline, and bounded;
-it is not evidence of a protected production deployment.
+This matrix is the current local evidence for the identity-plane P0 security
+and reliability cases. “Local” means synthetic, offline, and bounded. It is not
+evidence about a protected production deployment.
 
 | P0 case | Current local evidence | Status |
 | --- | --- | --- |
@@ -168,14 +188,14 @@ it is not evidence of a protected production deployment.
 | Control/execution socket isolation | Linux pathname snapshot negatives cover regular files, symlinks, unsafe modes, writable parents, and replacement; Runmill stream transport is explicitly unqualified | Local path hardening proven; actual tool-sandbox denial requires protected Linux execution |
 | Native provider principal/workspace and credential isolation | Codex WIF metadata/token evidence is fail-closed; provider adapter and fixed harness report unqualified where native proof is absent | Not achieved locally; protected provider qualification required |
 
-Do not promote a “local refusal proven” row to production readiness. The
-protected qualification gate must run the native Linux socket, process, sandbox,
-provider, and crash tests on the exact deployment image and record only
-non-secret evidence references.
+A “local refusal proven” row does not mean production-ready, so don't promote
+it to that. The protected qualification gate has to run the native Linux
+socket, process, sandbox, provider, and crash tests on the exact deployment
+image, and record only non-secret evidence references.
 
 ## What remains private or manual
 
-The public automated suite must stay offline and credential-free. The following evidence requires a protected qualification environment:
+The public automated suite has to stay offline and free of credentials. Everything below needs a protected qualification environment instead:
 
 | Area | Required qualification |
 | --- | --- |
@@ -188,23 +208,23 @@ The public automated suite must stay offline and credential-free. The following 
 | Windows runtime | native `.exe` discovery, ACL behavior, console/PTY restoration, argument handling, process exit/signal behavior, and installed vendor launchers |
 | Release signing | Authenticode, Apple Developer ID signing, and macOS notarization when required; the public workflow currently supplies checksums, Sigstore bundles, SBOMs, and GitHub provenance |
 
-Keep live qualification output out of the repository. Record only the date, OS, architecture, official vendor version, auth mode, result, and approved evidence location. Never commit account identifiers, token material, vendor state, keyring references, raw environment dumps, or billing records.
+Live qualification output stays out of the repository. Record only the date, OS, architecture, official vendor version, auth mode, result, and the approved evidence location. Never commit account identifiers, token material, vendor state, keyring references, raw environment dumps, or billing records.
 
 See [Compatibility and validation status](compatibility.md) for the deployment checklist and known limits.
 
 ## Adding tests
 
-Use the lowest layer that proves the behavior, then add a process-level test when the boundary matters.
+Start at the lowest layer that can prove the behavior. Add a process-level test when the boundary itself matters.
 
 - Put deterministic parsing and state transitions in unit tests.
 - Use an explicit temporary `--root` for CLI tests. Do not read a developer home directory.
 - Use injected secrets or synthetic markers. Do not open the host keyring.
-- Keep guided-login tests synthetic: prove initialization, the exact setup-token process call, wrapped-paste normalization, and malformed-input rejection without storing a real credential.
+- Keep guided-login tests synthetic. Prove initialization, the exact setup-token process call, wrapped-paste normalization, and malformed-input rejection without storing a real credential.
 - Use the native fake vendor when executable discovery, stdin/stdout, environment, state, or exit status is part of the contract.
 - Use a PTY only for terminal behavior. Always set a short timeout and verify terminal restoration.
-- Keep TUI CRUD rules in deterministic form and metadata-store tests. Add only a small real-PTY journey, and claim it only after it passes on the native CI targets.
-- Add native platform coverage for platform-gated behavior. A cross-compile check cannot prove runtime permissions or process behavior.
+- Keep TUI CRUD rules in deterministic form and metadata-store tests. Add only a small real-PTY journey, and don't claim it until it passes on the native CI targets.
+- Add native platform coverage for platform-gated behavior. A cross-compile check can't prove runtime permissions or process behavior.
 - Test the refusal path before the credential-access or vendor-spawn marker.
 - Assert that diagnostics, records, and debug output do not contain the synthetic secret.
 
-Changes to vendor contracts should also update [Compatibility and validation status](compatibility.md) and state which live qualification must be repeated.
+If you change a vendor contract, also update [Compatibility and validation status](compatibility.md) and say which live qualification has to be repeated.

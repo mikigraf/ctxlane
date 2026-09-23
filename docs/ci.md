@@ -1,51 +1,55 @@
 # CI and automation
 
-Automation has a different trust boundary from a developer laptop. `--non-interactive` controls prompts; it does not make a public runner safe for a long-lived credential.
+A CI runner sits behind a different trust boundary than a developer laptop. `--non-interactive` only controls prompts. It doesn't make a public runner a safe place for a long-lived credential.
 
 ## Credential hierarchy
 
-Use the least-personal credential compatible with the task:
+Pick the least personal credential that still gets the job done:
 
-1. Claude WIF for supported cloud/CI identity providers, because the upstream identity token can be exchanged by Anthropic's official client for short-lived access.
-2. A pre-authorized Codex OAuth profile only on a tightly controlled private runner where the subscription or workspace identity is required.
+1. Claude WIF, for supported cloud/CI identity providers. Anthropic's official client can exchange the upstream identity token for short-lived access.
+2. A pre-authorized Codex OAuth profile, but only on a tightly controlled private runner, and only where you need the subscription or workspace identity.
 
-Static API keys, subscription tokens, and access tokens are stored in the native OS keyring. `--non-interactive` refuses credential reads, writes, and deletes in the keyring, so these profiles are not a headless CI credential path.
+Static API keys, subscription tokens, and access tokens live in the native OS keyring. `--non-interactive` refuses to read, write, or delete credentials in the keyring, so these profiles won't work as a headless CI credential path.
 
-Do not copy a developer's vendor credential cache into a shared runner. `ctxlane` does not implement cache import/export.
+Don't copy a developer's vendor credential cache onto a shared runner. `ctxlane` has no cache import/export.
 
 ## Non-interactive behavior
 
-Global `--non-interactive` refuses an operation that may require:
+With the global `--non-interactive` flag, `ctxlane` refuses any operation that might need:
 
 - browser/device authorization;
 - terminal confirmation;
 - hidden terminal entry;
 - OS-keyring unlock or user consent.
 
-WIF requires the upstream identity-token file to be a private regular file. A cached Codex OAuth profile must be authorized before the non-interactive job starts and must remain isolated to a controlled private runner.
+WIF requires the upstream identity-token file to be a private regular file. A cached Codex OAuth profile has to be authorized before the non-interactive job starts, and it must stay isolated on a controlled private runner.
 
 ## Codex access-token policy
 
-An access-token profile requires `--workspace` at creation. When inherited `GITHUB_EVENT_NAME` identifies `pull_request` or `pull_request_target`, `ctxlane` refuses wrapper-managed static credentials and cached Codex OAuth before use. That check is defense-in-depth because code in the job can alter its own environment; GitHub job permissions, environment protection, and secret gating must prevent untrusted jobs from receiving credentials in the first place. When `CI` is set or `--non-interactive` is active, Claude subscription-token, Codex OAuth, and Codex access-token runs also require the explicit `ctxlane run --trusted-runner ...` flag. There is no environment-variable equivalent for that assertion because inherited environment is not a trust boundary.
+You have to pass `--workspace` when you create an access-token profile.
 
-This flag is a deliberate operator assertion, not a technical attestation. Set it only after verifying:
+If the inherited `GITHUB_EVENT_NAME` is `pull_request` or `pull_request_target`, `ctxlane` refuses wrapper-managed static credentials and cached Codex OAuth before using them. Treat that check as defense in depth, nothing more: code running in the job can change its own environment. The real protection has to come from GitHub job permissions, environment protection, and secret gating, so that untrusted jobs never receive credentials at all.
+
+When `CI` is set or `--non-interactive` is active, Claude subscription-token, Codex OAuth, and Codex access-token runs also need the explicit `ctxlane run --trusted-runner ...` flag. There's deliberately no environment-variable version of that assertion, because the inherited environment isn't a trust boundary.
+
+The flag is something an operator asserts on purpose. It isn't a technical attestation. Only set it once you've checked that:
 
 - the runner is private and access-controlled;
-- untrusted forks cannot select the credential-bearing job;
+- untrusted forks can't select the credential-bearing job;
 - protected branches/environments gate deployment secrets;
-- workflow files cannot be changed by an untrusted trigger before secret injection;
-- logs and retained artifacts do not contain environment dumps or vendor state;
-- employee offboarding and credential rotation are defined.
+- an untrusted trigger can't change workflow files before secrets are injected;
+- logs and retained artifacts don't contain environment dumps or vendor state;
+- you have a defined process for employee offboarding and credential rotation.
 
-Never use the assertion to make a public or shared runner appear trusted.
+Never use the assertion to make a public or shared runner look trusted.
 
 ## GitHub Actions pattern
 
-This repository's own CI does not need real vendor credentials. It uses unit tests and fake vendor executables. Workflow actions are pinned to immutable commit revisions; adjacent comments identify the tracked major line so updates can be reviewed deliberately.
+This repository's own CI doesn't need real vendor credentials. It runs unit tests and fake vendor executables. Workflow actions are pinned to immutable commit revisions, with a comment next to each pin naming the major line it tracks, so updates get a deliberate review.
 
-For a downstream private workflow, initialize metadata at runtime under an ephemeral absolute `--root`, create profiles and contexts, and use WIF to provide a short-lived identity. Do not commit generated `config.toml`, `state.toml`, identity tokens, or vendor homes.
+In a downstream private workflow, initialize metadata at runtime under an ephemeral absolute `--root`, create your profiles and contexts, and let WIF supply a short-lived identity. Don't commit the generated `config.toml` or `state.toml`, identity tokens, or vendor homes.
 
-Conceptual protected-job structure:
+Here's the rough shape of a protected job:
 
 ```yaml
 jobs:
@@ -64,11 +68,11 @@ jobs:
           --profile claude:ci claude -- -p "review this change"
 ```
 
-The setup needed to create `claude:ci` is deployment-specific and intentionally omitted. Use your WIF policy, not an inline credential. Pin actions to reviewed commit SHAs in a regulated deployment and keep those pins updated.
+We've left out the setup that creates `claude:ci` because it depends on your deployment. Use your WIF policy for it, not an inline credential. In a regulated deployment, pin actions to reviewed commit SHAs and keep those pins current.
 
 ## Claude WIF profile
 
-Create the identity-token file through the upstream OIDC/workload identity mechanism, restrict its permissions, then configure selectors:
+Create the identity-token file with your upstream OIDC/workload identity mechanism and restrict its permissions. Then configure the selectors:
 
 ```bash
 ctxlane profile add claude ci \
@@ -79,24 +83,24 @@ ctxlane profile add claude ci \
   --identity-token-file "$RUNNER_TEMP/anthropic-identity.jwt"
 ```
 
-`ctxlane` passes the selector names and file path to the official Claude client. It does not contact Anthropic's token endpoint, validate JWT claims, or refresh access tokens itself. Validate this flow with the exact IdP and Claude CLI deployed in your organization.
+`ctxlane` hands the selector names and file path to the official Claude client. It never contacts Anthropic's token endpoint, validates JWT claims, or refreshes access tokens on its own. Test this flow with the exact IdP and Claude CLI your organization deploys.
 
 ## Failure handling
 
-Use the wrapper exit categories in [Command reference](command-reference.md) to distinguish missing credentials (`11`), required interaction (`14`), policy refusal (`15`), and vendor incompatibility (`16`). A started vendor CLI returns its own exit code.
+The wrapper's exit categories, listed in [Command reference](command-reference.md), tell you which failure you hit: missing credentials (`11`), required interaction (`14`), policy refusal (`15`), or vendor incompatibility (`16`). Once a vendor CLI has started, you get its own exit code instead.
 
-Run these checks during image qualification:
+Run these checks while qualifying an image:
 
 ```bash
 ctxlane --non-interactive doctor
 ctxlane --non-interactive credential check --all
 ```
 
-`doctor` failing because an unused provider binary is absent can be narrowed with `--provider`. Do not print `env`, vendor state, or config indiscriminately when diagnosing a credential job.
+If `doctor` fails only because a provider binary you don't use is missing, narrow it with `--provider`. When you're debugging a credential job, don't dump `env`, vendor state, or config wholesale.
 
 ## Rotation and revocation
 
-Supported local `logout` is cleanup, not a remote revocation guarantee. Disable or revoke WIF sources at the upstream identity provider. Revoke or rotate static credentials through the vendor when:
+Local `logout`, where supported, is cleanup. It doesn't guarantee anything was revoked remotely. Disable or revoke WIF sources at the upstream identity provider. Revoke or rotate static credentials through the vendor when:
 
 - a token may have appeared in logs or artifacts;
 - a runner or repository is compromised;
